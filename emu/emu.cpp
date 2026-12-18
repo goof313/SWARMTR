@@ -16,6 +16,8 @@
 #include "prelude_cpu.h"
 
 std::barrier<>* sw_emu_bar = nullptr;
+int sw_emu_slots[16] = {0};
+thread_local u32 sw_emu_lane = 0;
 
 #include "../kernel/shake.h"
 #include "../kernel/nano_core.h"
@@ -33,8 +35,11 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: emu <job.bin> [threads]\n");
         return 2;
     }
-    u32 threads = argc > 2 ? (u32)strtoul(argv[2], 0, 10) : SW_HIDDEN;
-    if (threads < 1 || threads > SW_HIDDEN) threads = SW_HIDDEN;
+    // The kernel is warp-synchronous: it runs with exactly SW_HIDDEN lanes, on
+    // the GPU and here. The argument is accepted and ignored so the harness can
+    // stay the same.
+    (void)argc;
+    const u32 threads = SW_HIDDEN;
 
     FILE* f = fopen(argv[1], "rb");
     if (!f) {
@@ -60,27 +65,24 @@ int main(int argc, char** argv) {
 
     const size_t n_w1 = (size_t)SW_N_IN * SW_HIDDEN;
     std::vector<sw_w1> w1(n_w1);
-    std::vector<int> b1(SW_HIDDEN), w2(SW_HIDDEN);
+    std::vector<int> tail(2 * SW_HIDDEN + 1);
     std::vector<u32> order(n_rows);
-    int b2 = 0;
-    int hv[SW_HIDDEN];
-    long long err = 0;
 
     std::barrier<> bar(threads);
     sw_emu_bar = &bar;
 
     for (u32 nano = 0; nano < n_nanos; nano++) {
         std::vector<std::thread> ts;
+        u8 h[32];
         for (u32 t = 0; t < threads; t++) {
             ts.emplace_back([&, t] {
-                sw_train_nano(&d, seeds.data() + (size_t)nano * 32, steps, lr_shift, init_range, w1.data(), b1.data(),
-                              w2.data(), &b2, order.data(), hv, &err, t, threads);
+                sw_emu_lane = t;
+                sw_train_nano(&d, seeds.data() + (size_t)nano * 32, steps, lr_shift, init_range, w1.data(),
+                              order.data(), t, h, tail.data());
             });
         }
         for (auto& x : ts) x.join();
 
-        u8 h[32];
-        sw_weights_hash(w1.data(), b1.data(), w2.data(), b2, h);
         for (int i = 0; i < 32; i++) printf("%02x", h[i]);
         printf("\n");
         fflush(stdout);

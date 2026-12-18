@@ -64,7 +64,7 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]]) -> Vec<String> {
 /// Compile the kernel for the CPU and run it against the reference. This needs
 /// no GPU, so it runs in CI on every change: if the kernel and the reference
 /// ever disagree, the build fails instead of the chain splitting.
-fn emu_check(threads: &[u32]) {
+fn emu_check() {
     let (data, seeds, hp) = check_case(400, 3);
     let dir = std::env::temp_dir().join(format!("swarmtr-emu-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
@@ -91,22 +91,20 @@ fn emu_check(threads: &[u32]) {
     let want = reference_hashes(&data, &seeds);
     println!("  {:.1?}\n", t.elapsed());
 
-    let mut failed = false;
-    for &n in threads {
-        let t = Instant::now();
-        let r = std::process::Command::new(&exe).arg(&job_path).arg(n.to_string()).output().expect("run emu");
-        let got: Vec<String> = String::from_utf8_lossy(&r.stdout).lines().map(|l| l.trim().to_string()).collect();
-        if got == want {
-            println!("kernel on {n:>2} thread(s): matches the reference ({:.1?})", t.elapsed());
-        } else {
-            failed = true;
-            println!("kernel on {n:>2} thread(s): MISMATCH");
-            for (i, (a, b)) in want.iter().zip(got.iter().chain(core::iter::repeat(&String::new()))).enumerate() {
-                if a != b {
-                    println!("  nano {i}: reference {a}\n          kernel    {b}");
-                }
+    // The kernel is warp-synchronous: 16 lanes, on the GPU and in the emulator.
+    let t = Instant::now();
+    let r = std::process::Command::new(&exe).arg(&job_path).output().expect("run emu");
+    let got: Vec<String> = String::from_utf8_lossy(&r.stdout).lines().map(|l| l.trim().to_string()).collect();
+    let failed = got != want;
+    if failed {
+        println!("kernel on 16 lanes: MISMATCH");
+        for (i, (a, b)) in want.iter().zip(got.iter().chain(core::iter::repeat(&String::new()))).enumerate() {
+            if a != b {
+                println!("  nano {i}: reference {a}\n          kernel    {b}");
             }
         }
+    } else {
+        println!("kernel on 16 lanes: matches the reference ({:.1?})", t.elapsed());
     }
     let _ = std::fs::remove_dir_all(&dir);
     if failed {
@@ -313,7 +311,7 @@ fn main() {
         return println!("SWARMTR {}", env!("CARGO_PKG_VERSION"));
     }
     if has("--emu-check") {
-        return emu_check(&[1, 4, 16]);
+        return emu_check();
     }
     if has("--compile-check") {
         return compile_check();

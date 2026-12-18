@@ -91,9 +91,10 @@ packaging/              Windows, Linux and HiveOS packages
 
 | | |
 |---|---|
-| Kernel vs reference | **bit-identical** on 1, 4 and 16 threads, and on real Ampere and Turing cards |
+| Kernel vs reference | **bit-identical**, in the emulator and on real Ampere and Turing cards |
 | Compiles for | sm_61 (GTX 10) → sm_120 (RTX 50), no register spills |
-| Shared memory | 32,976 bytes — fits in 48 KB on every one of them |
+| Shared memory | **32,768 bytes and zero barriers** — 2 nanos per Turing SM, 3 per Ampere SM |
+| Measured on a 6-GPU rig | RTX A400 112.9 nanos/s, CMP 30HX 51.4 each (alpha.2) |
 | Reference speed | 38 ms per nano on one CPU core |
 
 ## Why the weights live in shared memory
@@ -105,12 +106,21 @@ measured why — those cards do random global reads at 0.15x the A400's rate,
 while being 1.35x *faster* at arithmetic. The kernel was pointed at the one thing
 they are bad at.
 
-So the input layer is now int16 and 32 KB in total, held in shared memory for the
-whole of training. The loop never touches global memory, which should turn the
-CMPs from far behind to well ahead. The shape was chosen by measurement: folding
-the fingerprint from 1024 bits to 512 cost a third of the accuracy, while cutting
-hidden units from 64 to 16 cost 2.7%, so the input stays wide and the hidden
-layer is narrow.
+So the input layer is int16 and 32 KB in total, held in shared memory for the
+whole of training: the loop never touches global memory. On the same rig that
+took the CMPs from 7.4 to 51.4 nanos/s, and the A400 from 55.9 to 112.9.
+
+The shape was chosen by measurement. Folding the fingerprint from 1024 bits to
+512 cost a third of the accuracy, while cutting hidden units from 64 to 16 cost
+2.7% — so the input stays wide and the hidden layer is narrow.
+
+Then the rig showed a second limit: at 32,976 bytes a Turing SM could hold only
+**one** nano, because it has 64 KB of shared memory, while Ampere's 100 KB held
+three. The CMPs were starved of work by 208 bytes. So everything except the input
+layer — the second layer, the biases, the hidden vector, the error — moved into
+the lanes' registers and now travels between them by warp shuffle. Shared memory
+is exactly **32,768 bytes**, two nanos fit in a Turing SM, and because the block
+is 16 lanes of one warp, the kernel uses **no barriers at all**.
 
 ## Building from source
 

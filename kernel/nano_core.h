@@ -146,28 +146,62 @@ struct sw_data {
 // w1 is [n_in][hidden] row-major, so threads reading w1[i * H + j] for
 // consecutive j are coalesced.
 
+// One hidden unit, post-ReLU, summed over set bits in ascending order — that
+// fixed order is part of consensus. `j` is the lane's own unit; `b1` points at
+// that lane's bias (a single value when lane-owned, an array when not).
 SW_DEVICE int sw_hidden(const sw_w1* w1, const int* b1, const u32* bits, u32 n_bits, u32 j) {
-    long long acc = b1[j];
+    long long acc = b1[0];
     for (u32 t = 0; t < n_bits; t++) acc += w1[bits[t] * SW_HIDDEN + j];
     if (acc < 0) acc = 0;
     if (acc > 2147483647LL) acc = 2147483647LL;
     return (int)acc;
 }
 
-// One block trains one nano. `scratch` is shared: hv[SW_HIDDEN] then the error.
-// Every thread must call this; it synchronises internally.
-SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range,
-                             sw_w1* w1, int* b1, int* w2, int* b2, u32* order, int* hv, long long* err, u32 tid,
-                             u32 nthreads) {
-    // Initialisation runs in the reference's order, so one thread does it.
+// Defined below, after the hash helpers.
+SW_DEVICE void sw_weights_hash(const sw_w1* w1, const int* b1, const int* w2, int b2, u8 out[32]);
+
+// Trains one nano. Must be called by exactly SW_HIDDEN threads of one warp.
+//
+// Only the input layer is in shared memory, and it is exactly 32 KB. Everything
+// else — the second layer, the biases, the hidden vector, the error — lives in
+// the lanes' registers and moves between them by warp shuffle. That is not a
+// micro-optimisation: 32,768 bytes lets a Turing SM hold two nanos instead of
+// one (64 KB of shared memory per SM), and being inside a single warp replaces
+// every barrier with warp-synchronous execution.
+//
+// `w1` is shared, `order` and `out_*` are global. Lane j owns hidden unit j.
+SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range, sw_w1* w1,
+                             u32* order, u32 tid, u8 out_hash[32], int* out_tail) {
+    // Lane-owned state.
+    int my_b1 = 0, my_w2 = 0, b2 = 0;
+
     if (tid == 0) {
         sw_stream st;
         sw_stream_init(&st, "MATTER/INIT", seed);
         for (u32 k = 0; k < SW_N_IN * SW_HIDDEN; k++) w1[k] = (sw_w1)sw_centered(&st, init_range);
-        for (u32 k = 0; k < SW_HIDDEN; k++) b1[k] = sw_centered(&st, init_range);
-        for (u32 k = 0; k < SW_HIDDEN; k++) w2[k] = sw_centered(&st, init_range);
-        *b2 = 0;
+        // b1 then w2, in the reference's order. Lane 0 draws each value and
+        // hands it to the lane that owns it.
+        for (u32 j = 0; j < SW_HIDDEN; j++) {
+            int v = sw_centered(&st, init_range);
+            v = SW_SHFL(v, 0);
+            if (tid == j) my_b1 = v;
+        }
+        for (u32 j = 0; j < SW_HIDDEN; j++) {
+            int v = sw_centered(&st, init_range);
+            v = SW_SHFL(v, 0);
+            if (tid == j) my_w2 = v;
+        }
         for (u32 k = 0; k < d->n_rows; k++) order[k] = k;
+    } else {
+        // The other lanes must take part in every shuffle lane 0 issues.
+        for (u32 j = 0; j < SW_HIDDEN; j++) {
+            int v = SW_SHFL(0, 0);
+            if (tid == j) my_b1 = v;
+        }
+        for (u32 j = 0; j < SW_HIDDEN; j++) {
+            int v = SW_SHFL(0, 0);
+            if (tid == j) my_w2 = v;
+        }
     }
     SW_SYNC();
 
@@ -187,43 +221,49 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
         const u32* bits = d->bits + d->row_off[r];
         u32 n_bits = d->row_off[r + 1] - d->row_off[r];
 
-        // Forward: thread j owns hidden unit j.
-        for (u32 j = tid; j < SW_HIDDEN; j += nthreads) hv[j] = sw_hidden(w1, b1, bits, n_bits, j);
-        SW_SYNC();
+        int my_hv = sw_hidden(w1, &my_b1, bits, n_bits, tid);
 
-        // The output sum is serial and in index order, because the reference's
-        // order is part of consensus.
-        if (tid == 0) {
-            long long y = *b2;
-            for (u32 j = 0; j < SW_HIDDEN; j++) y += sw_asr((long long)w2[j] * (long long)hv[j], SW_SHIFT);
-            long long e = y - (long long)d->value[r];
+        // The output sum is serial and in lane order, because the reference's
+        // order is part of consensus. A tree reduction would be faster and give
+        // a different answer.
+        long long e = 0;
+        {
+            long long y = b2;
+            SW_UNROLL
+            for (u32 j = 0; j < SW_HIDDEN; j++) {
+                int hj = SW_SHFL(my_hv, j);
+                int wj = SW_SHFL(my_w2, j);
+                y += sw_asr((long long)wj * (long long)hj, SW_SHIFT);
+            }
+            e = y - (long long)d->value[r];
             if (e > SW_MAX_ERR) e = SW_MAX_ERR;
             if (e < -SW_MAX_ERR) e = -SW_MAX_ERR;
-            *err = e;
         }
-        SW_SYNC();
-
-        long long e = *err;
         if (e == 0) continue;
 
-        // Backward: per-j and independent, so it parallelises exactly.
-        for (u32 j = tid; j < SW_HIDDEN; j += nthreads) {
-            long long g2 = sw_asr(e * (long long)hv[j], SW_SHIFT);
-            w2[j] = sw_sub_shift(w2[j], g2, lr_shift);
-            if (hv[j] > 0) {
-                long long dh = sw_asr(e * (long long)w2[j], SW_SHIFT);
-                if (dh != 0) {
-                    for (u32 t = 0; t < n_bits; t++) {
-                        u32 k = bits[t] * SW_HIDDEN + j;
-                        w1[k] = sw_sub_shift_w1(w1[k], dh, lr_shift);
-                    }
-                    b1[j] = sw_sub_shift(b1[j], dh, lr_shift);
+        // Backward: per-lane and independent, so it parallelises exactly.
+        long long g2 = sw_asr(e * (long long)my_hv, SW_SHIFT);
+        my_w2 = sw_sub_shift(my_w2, g2, lr_shift);
+        if (my_hv > 0) {
+            long long dh = sw_asr(e * (long long)my_w2, SW_SHIFT);
+            if (dh != 0) {
+                for (u32 t = 0; t < n_bits; t++) {
+                    u32 k = bits[t] * SW_HIDDEN + tid;
+                    w1[k] = sw_sub_shift_w1(w1[k], dh, lr_shift);
                 }
+                my_b1 = sw_sub_shift(my_b1, dh, lr_shift);
             }
         }
-        if (tid == 0) *b2 = sw_sub_shift(*b2, e, lr_shift);
+        b2 = sw_sub_shift(b2, e, lr_shift);
         SW_SYNC();
     }
+
+    // Write the narrow layer out, one entry per lane.
+    out_tail[tid] = my_b1;
+    out_tail[SW_HIDDEN + tid] = my_w2;
+    if (tid == 0) out_tail[2 * SW_HIDDEN] = b2;
+    SW_SYNC();
+    if (tid == 0) sw_weights_hash(w1, out_tail, out_tail + SW_HIDDEN, b2, out_hash);
 }
 
 // ---------------------------------------------------------------- weights hash
@@ -259,7 +299,7 @@ SW_DEVICE void sw_weights_hash(const sw_w1* w1, const int* b1, const int* w2, in
 SW_DEVICE int sw_predict(const sw_w1* w1, const int* b1, const int* w2, int b2, const u32* bits, u32 n_bits) {
     long long acc = b2;
     for (u32 j = 0; j < SW_HIDDEN; j++) {
-        int h = sw_hidden(w1, b1, bits, n_bits, j);
+        int h = sw_hidden(w1, b1 + j, bits, n_bits, j);
         acc += sw_asr((long long)w2[j] * (long long)h, SW_SHIFT);
     }
     if (acc > 2147483647LL) acc = 2147483647LL;
