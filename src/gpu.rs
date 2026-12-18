@@ -162,6 +162,7 @@ impl Gpu {
         }
         self.stream.synchronize().map_err(derr)?;
         let raw = self.stream.clone_dtoh(&d_hash).map_err(derr)?;
-        Ok(raw.chunks_exact(32).map(|c| c.try_into().unwrap()).collect())
+        let (hashes, _) = raw.as_chunks::<32>();
+        Ok(hashes.to_vec())
     }
 }
