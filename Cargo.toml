@@ -1,0 +1,17 @@
+[package]
+name = "swarmtr"
+version = "0.1.0"
+edition = "2024"
+description = "SWARMTR: the Matter Network miner. GPU training is the proof of work."
+license = "MIT OR Apache-2.0"
+publish = false
+
+[dependencies]
+cudarc = { version = "0.19.10", default-features = false, features = ["driver", "nvrtc", "dynamic-loading", "cuda-12000"] }
+matter-core = { git = "https://github.com/goof313/matter-network", version = "0.1.0" }
+matter-train = { git = "https://github.com/goof313/matter-network", version = "0.1.0" }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1

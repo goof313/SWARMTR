@@ -1,0 +1,98 @@
+# Builds Windows, Linux and HiveOS packages and publishes a release.
+# Start it from Actions ("Run workflow", enter a version like 0.1.0-alpha.1)
+# or by pushing a tag like v0.1.0.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, e.g. 0.1.0-alpha.1 (a '-' suffix makes it a pre-release)"
+        required: true
+permissions:
+  contents: write
+env:
+  NVRTC: "12.9.86"
+  VERSION: ${{ inputs.version || github.ref_name }}
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build (glibc 2.27, runs on HiveOS and older distros)
+        run: |
+          pip install --quiet ziglang cargo-zigbuild
+          cargo zigbuild --release --target x86_64-unknown-linux-gnu.2.27
+      - name: Package
+        run: |
+          V=${VERSION#v}
+          pip download --quiet nvidia-cuda-nvrtc-cu12==$NVRTC --no-deps --only-binary=:all: --platform manylinux_2_12_x86_64 -d whl
+          mkdir nv && unzip -q -j whl/*.whl 'nvidia/cuda_nvrtc/lib/libnvrtc.so.12' 'nvidia/cuda_nvrtc/lib/libnvrtc-builtins.so.12.9' '*License.txt' -d nv
+          BIN=target/x86_64-unknown-linux-gnu/release/swarmtr
+          mkdir -p dist/swarmtr
+          cp $BIN nv/libnvrtc* packaging/linux/README.txt packaging/linux/start.sh dist/swarmtr/
+          cp nv/License.txt dist/swarmtr/NVIDIA-NVRTC-LICENSE.txt
+          tar -C dist -czf dist/swarmtr-$V-linux.tar.gz swarmtr
+          mkdir -p hive/swarmtr
+          cp packaging/hiveos/swarmtr/* $BIN nv/libnvrtc* hive/swarmtr/
+          cp nv/License.txt hive/swarmtr/NVIDIA-NVRTC-LICENSE.txt
+          sed -i "s/__VERSION__/$V/" hive/swarmtr/h-manifest.conf
+          chmod +x hive/swarmtr/*.sh hive/swarmtr/swarmtr
+          tar -C hive -czf dist/swarmtr-$V.tar.gz swarmtr
+      - uses: actions/upload-artifact@v4
+        with: { name: linux, path: "dist/*.tar.gz" }
+
+  windows:
+    runs-on: windows-latest
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --release
+      - name: Package
+        run: |
+          V=${VERSION#v}
+          pip download --quiet nvidia-cuda-nvrtc-cu12==$NVRTC --no-deps --only-binary=:all: --platform win_amd64 -d whl
+          # Git Bash on Windows has no unzip; extract with Python.
+          python - <<'PY'
+          import glob, os, zipfile
+          os.makedirs("nv", exist_ok=True)
+          want = {"nvrtc64_120_0.dll", "nvrtc-builtins64_129.dll", "License.txt"}
+          z = zipfile.ZipFile(glob.glob("whl/*.whl")[0])
+          for n in z.namelist():
+              base = n.rsplit("/", 1)[-1]
+              if base in want:
+                  open(os.path.join("nv", base), "wb").write(z.read(n))
+          missing = want - set(os.listdir("nv"))
+          assert not missing, missing
+          PY
+          mkdir -p dist/swarmtr
+          cp target/release/swarmtr.exe nv/*.dll packaging/windows/README.txt packaging/windows/start.bat dist/swarmtr/
+          cp nv/License.txt dist/swarmtr/NVIDIA-NVRTC-LICENSE.txt
+          cd dist && 7z a -tzip swarmtr-$V-win64.zip swarmtr >/dev/null
+      - uses: actions/upload-artifact@v4
+        with: { name: windows, path: "dist/*.zip" }
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: dist, merge-multiple: true }
+      - id: v
+        run: echo "v=${VERSION#v}" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          tag_name: v${{ steps.v.outputs.v }}
+          name: SWARMTR v${{ steps.v.outputs.v }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ contains(steps.v.outputs.v, '-') }}
+          body: |
+            **Windows:** download `swarmtr-*-win64.zip` → extract → run `swarmtr.exe`.
+            **Linux:** download `swarmtr-*-linux.tar.gz` → `tar xf` → `./swarmtr`.
+            **HiveOS:** flight sheet → Custom miner → installation URL = link to `swarmtr-*.tar.gz`.
+
+            First thing to run on a new rig: `swarmtr --selftest`. Every card must print PASS.

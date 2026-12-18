@@ -1,0 +1,167 @@
+//! NVIDIA backend: compile the kernel to native code for the installed GPU.
+
+use std::ffi::{CStr, CString, c_char};
+
+use cudarc::nvrtc::{result as nvrtc, sys as nvrtc_sys};
+
+pub type Result<T> = std::result::Result<T, String>;
+
+/// Run `f`, turning a library-loading panic inside cudarc into a plain error, so
+/// a machine with no CUDA installed gets a sentence rather than a backtrace.
+fn quiet<T>(f: impl FnOnce() -> T + std::panic::UnwindSafe) -> std::result::Result<T, ()> {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let r = std::panic::catch_unwind(f);
+    std::panic::set_hook(prev);
+    r.map_err(|_| ())
+}
+
+/// Compile to a native CUBIN for `sm_{major}{minor}`. Native code loads on any
+/// driver new enough for the card, so no PTX JIT step is needed at startup.
+pub fn compile_cubin(src: &str, cc: (i32, i32)) -> Result<Vec<u8>> {
+    let csrc = CString::new(src).unwrap();
+    let missing = "the NVRTC library is missing. Keep the nvrtc files that came in the download next to swarmtr.";
+    let prog = match quiet(|| nvrtc::create_program(&csrc, None)) {
+        Err(()) => return Err(missing.into()),
+        Ok(r) => r.map_err(|e| format!("NVRTC error: {e:?}"))?,
+    };
+    let opts = vec![format!("--gpu-architecture=sm_{}{}", cc.0, cc.1), "-std=c++17".to_string()];
+    unsafe {
+        if let Err(e) = nvrtc::compile_program(prog, &opts) {
+            let log = nvrtc::get_program_log(prog).unwrap_or_default();
+            let log = CStr::from_ptr(log.as_ptr()).to_string_lossy().into_owned();
+            let _ = nvrtc::destroy_program(prog);
+            return Err(format!("kernel compile failed for sm_{}{} ({e:?}):\n{log}", cc.0, cc.1));
+        }
+        let mut size = 0usize;
+        nvrtc_sys::nvrtcGetCUBINSize(prog, &mut size).result().map_err(|e| format!("{e:?}"))?;
+        let mut buf = vec![0u8; size];
+        nvrtc_sys::nvrtcGetCUBIN(prog, buf.as_mut_ptr() as *mut c_char).result().map_err(|e| format!("{e:?}"))?;
+        let _ = nvrtc::destroy_program(prog);
+        Ok(buf)
+    }
+}
+
+// ---------------------------------------------------------------- devices
+
+use cudarc::driver::sys::CUdevice_attribute as Attr;
+use cudarc::driver::{CudaContext, CudaFunction, CudaStream, LaunchConfig, PushKernelArg};
+use cudarc::nvrtc::Ptx;
+use matter_train::Dataset;
+use std::sync::Arc;
+
+use crate::job;
+use crate::kernel::{cuda_source, HIDDEN, WEIGHTS_INTS};
+
+fn derr<E: std::fmt::Debug>(e: E) -> String {
+    format!("{e:?}")
+}
+
+pub fn device_count() -> Result<usize> {
+    match quiet(CudaContext::device_count) {
+        Err(()) => Err("NVIDIA driver not found. Install a current NVIDIA driver (AMD support comes later).".into()),
+        Ok(Err(e)) => Err(format!("NVIDIA driver is not working ({e:?}). Try updating or reinstalling it.")),
+        Ok(Ok(n)) => Ok(n as usize),
+    }
+}
+
+pub struct Gpu {
+    pub name: String,
+    pub cc: (i32, i32),
+    pub total_mem: usize,
+    pub sms: u32,
+    pub pci_bus: i32,
+    ctx: Arc<CudaContext>,
+    stream: Arc<CudaStream>,
+    train_fn: Option<CudaFunction>,
+    pub last_compile_secs: f64,
+}
+
+impl Gpu {
+    pub fn open(ordinal: usize) -> Result<Self> {
+        let ctx = CudaContext::new(ordinal).map_err(derr)?;
+        let stream = ctx.default_stream();
+        let attr = |a| ctx.attribute(a).unwrap_or(0);
+        Ok(Gpu {
+            name: ctx.name().unwrap_or_else(|_| "NVIDIA GPU".into()),
+            cc: ctx.compute_capability().map_err(derr)?,
+            total_mem: ctx.total_mem().unwrap_or(0),
+            sms: attr(Attr::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT) as u32,
+            pci_bus: attr(Attr::CU_DEVICE_ATTRIBUTE_PCI_BUS_ID),
+            ctx,
+            stream,
+            train_fn: None,
+            last_compile_secs: 0.0,
+        })
+    }
+
+    pub fn free_mem(&self) -> usize {
+        self.ctx.mem_get_info().map(|(f, _)| f).unwrap_or(0)
+    }
+
+    /// Compile the kernel for this exact GPU. Done once per run.
+    pub fn prepare(&mut self) -> Result<()> {
+        if self.train_fn.is_some() {
+            return Ok(());
+        }
+        let t = std::time::Instant::now();
+        let cubin = compile_cubin(&cuda_source(), self.cc)?;
+        self.last_compile_secs = t.elapsed().as_secs_f64();
+        let module = self.ctx.load_module(Ptx::from_binary(cubin)).map_err(derr)?;
+        self.train_fn = Some(module.load_function("sw_train_batch").map_err(derr)?);
+        Ok(())
+    }
+
+    /// How many nanos can be trained at once, given this card's memory.
+    /// Each needs its weights plus a shuffle buffer of one u32 per row.
+    pub fn max_batch(&self, n_rows: usize) -> u32 {
+        let per_nano = WEIGHTS_INTS * 4 + n_rows * 4 + 32;
+        let usable = self.free_mem().saturating_sub(256 << 20);
+        ((usable / per_nano.max(1)).max(1) as u32).min(4096)
+    }
+
+    /// Train one batch of nanos and return their weights hashes, in seed order.
+    /// This is the mining inner loop and the self-test at once.
+    pub fn train_batch(&mut self, data: &Dataset, seeds: &[[u8; 32]], hp: &matter_train::HParams) -> Result<Vec<[u8; 32]>> {
+        self.prepare()?;
+        let f = self.train_fn.clone().unwrap();
+        let n = seeds.len() as u32;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let (row_off, bits, value) = job::arrays(data);
+        let n_rows = data.rows.len() as u32;
+
+        let d_off = self.stream.clone_htod(&row_off).map_err(derr)?;
+        let d_bits = self.stream.clone_htod(&bits).map_err(derr)?;
+        let d_val = self.stream.clone_htod(&value).map_err(derr)?;
+        let flat: Vec<u8> = seeds.iter().flatten().copied().collect();
+        let d_seeds = self.stream.clone_htod(&flat).map_err(derr)?;
+        let mut d_w = self.stream.alloc_zeros::<i32>(WEIGHTS_INTS * n as usize).map_err(derr)?;
+        let mut d_order = self.stream.alloc_zeros::<u32>(n_rows as usize * n as usize).map_err(derr)?;
+        let mut d_hash = self.stream.alloc_zeros::<u8>(32 * n as usize).map_err(derr)?;
+
+        let cfg = LaunchConfig { grid_dim: (n, 1, 1), block_dim: (HIDDEN, 1, 1), shared_mem_bytes: 0 };
+        unsafe {
+            self.stream
+                .launch_builder(&f)
+                .arg(&d_off)
+                .arg(&d_bits)
+                .arg(&d_val)
+                .arg(&n_rows)
+                .arg(&d_seeds)
+                .arg(&hp.steps)
+                .arg(&hp.lr_shift)
+                .arg(&hp.init_range)
+                .arg(&mut d_w)
+                .arg(&mut d_order)
+                .arg(&mut d_hash)
+                .arg(&n)
+                .launch(cfg)
+                .map_err(derr)?;
+        }
+        self.stream.synchronize().map_err(derr)?;
+        let raw = self.stream.clone_dtoh(&d_hash).map_err(derr)?;
+        Ok(raw.chunks_exact(32).map(|c| c.try_into().unwrap()).collect())
+    }
+}

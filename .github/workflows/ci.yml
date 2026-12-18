@@ -1,0 +1,20 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: clippy }
+      - run: cargo build --release
+      - run: cargo clippy --release --all-targets -- -D warnings
+      # The kernel must agree with the reference trainer exactly, or a block it
+      # finds would be rejected by every node. Checked on CPU, so no GPU needed.
+      - name: Kernel matches the reference trainer
+        run: ./target/release/swarmtr --emu-check
+      - name: Kernel compiles for every GPU generation
+        run: |
+          pip install --quiet nvidia-cuda-nvrtc-cu12==12.9.86
+          export LD_LIBRARY_PATH=$(python3 -c "import os,nvidia.cuda_nvrtc as m; print(os.path.join(list(m.__path__)[0],'lib'))")
+          ./target/release/swarmtr --compile-check
