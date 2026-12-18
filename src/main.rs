@@ -50,12 +50,12 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]]) -> Vec<String> {
             let spec = matter_core::types::NanoSpec {
                 task_id: seed("task"),
                 seed: *s,
-                arch_id: matter_train::ARCH_FP1024_H64,
+                arch_id: matter_train::ARCH_FP1024_H16,
                 hparam_id: HP_DEFAULT,
                 data_hash: data.hash(),
                 code_version: 1,
             };
-            let w = matter_train::train(data, &spec, matter_train::ARCH_FP1024_H64, HP_DEFAULT).expect("reference");
+            let w = matter_train::train(data, &spec, matter_train::ARCH_FP1024_H16, HP_DEFAULT).expect("reference");
             hex(&w.hash())
         })
         .collect()
@@ -313,7 +313,7 @@ fn main() {
         return println!("SWARMTR {}", env!("CARGO_PKG_VERSION"));
     }
     if has("--emu-check") {
-        return emu_check(&[1, 8, 64]);
+        return emu_check(&[1, 4, 16]);
     }
     if has("--compile-check") {
         return compile_check();

@@ -10,6 +10,9 @@ pub fn cuda_source() -> String {
     format!("{PRELUDE_CUDA}\n{SHAKE}\n{NANO_CORE}\n{ENTRY_CUDA}")
 }
 
-/// Ints of weight storage per nano: w1 + b1 + w2 + b2.
-pub const WEIGHTS_INTS: usize = 1024 * 64 + 64 + 64 + 1;
-pub const HIDDEN: u32 = 64;
+pub const N_IN: usize = 1024;
+pub const HIDDEN: u32 = 16;
+/// int16 weights per nano: the 32 KB that fits in shared memory.
+pub const W1_LEN: usize = N_IN * HIDDEN as usize;
+/// The narrow second layer, as ints: b1, w2, b2.
+pub const TAIL_LEN: usize = 2 * HIDDEN as usize + 1;

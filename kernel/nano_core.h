@@ -13,8 +13,16 @@
 #define SW_ONE 65536
 #define SW_SHIFT 16
 #define SW_MAX_ERR (4 * (long long)SW_ONE)
-#define SW_HIDDEN 64
+#define SW_HIDDEN 16
 #define SW_N_IN 1024
+// Input-to-hidden weights are int16, so the layer is 32 KB and lives in shared
+// memory. That is the whole reason for this shape: with the weights resident in
+// shared memory the training loop never touches global memory, and cards with
+// weak random global access — mining cards especially — stop being crippled.
+// Measured: in global memory, a CMP 30HX ran 7.5x slower than an RTX A400
+// despite having 3.7x the cores.
+typedef short sw_w1;
+#define SW_W1_BYTES ((u64)SW_N_IN * SW_HIDDEN * sizeof(sw_w1))
 
 // Arithmetic right shift, spelled out: C++17 leaves the sign behaviour of >> on
 // negative values implementation-defined, and consensus cannot rest on that.
@@ -27,6 +35,15 @@ SW_DEVICE int sw_sub_shift(int v, long long g, u32 shift) {
     if (r > 2147483647LL) r = 2147483647LL;
     if (r < -2147483648LL) r = -2147483648LL;
     return (int)r;
+}
+
+// The same, clamped to int16. Trained weights sit far inside this range, so the
+// clamp is a guard, but it must saturate identically everywhere rather than wrap.
+SW_DEVICE sw_w1 sw_sub_shift_w1(sw_w1 v, long long g, u32 shift) {
+    long long r = (long long)v - sw_asr(g, shift);
+    if (r > 32767LL) r = 32767LL;
+    if (r < -32768LL) r = -32768LL;
+    return (sw_w1)r;
 }
 
 // ---------------------------------------------------------------- tagged hash
@@ -129,7 +146,7 @@ struct sw_data {
 // w1 is [n_in][hidden] row-major, so threads reading w1[i * H + j] for
 // consecutive j are coalesced.
 
-SW_DEVICE int sw_hidden(const int* w1, const int* b1, const u32* bits, u32 n_bits, u32 j) {
+SW_DEVICE int sw_hidden(const sw_w1* w1, const int* b1, const u32* bits, u32 n_bits, u32 j) {
     long long acc = b1[j];
     for (u32 t = 0; t < n_bits; t++) acc += w1[bits[t] * SW_HIDDEN + j];
     if (acc < 0) acc = 0;
@@ -139,13 +156,14 @@ SW_DEVICE int sw_hidden(const int* w1, const int* b1, const u32* bits, u32 n_bit
 
 // One block trains one nano. `scratch` is shared: hv[SW_HIDDEN] then the error.
 // Every thread must call this; it synchronises internally.
-SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range, int* w1,
-                             int* b1, int* w2, int* b2, u32* order, int* hv, long long* err, u32 tid, u32 nthreads) {
+SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range,
+                             sw_w1* w1, int* b1, int* w2, int* b2, u32* order, int* hv, long long* err, u32 tid,
+                             u32 nthreads) {
     // Initialisation runs in the reference's order, so one thread does it.
     if (tid == 0) {
         sw_stream st;
         sw_stream_init(&st, "MATTER/INIT", seed);
-        for (u32 k = 0; k < SW_N_IN * SW_HIDDEN; k++) w1[k] = sw_centered(&st, init_range);
+        for (u32 k = 0; k < SW_N_IN * SW_HIDDEN; k++) w1[k] = (sw_w1)sw_centered(&st, init_range);
         for (u32 k = 0; k < SW_HIDDEN; k++) b1[k] = sw_centered(&st, init_range);
         for (u32 k = 0; k < SW_HIDDEN; k++) w2[k] = sw_centered(&st, init_range);
         *b2 = 0;
@@ -197,7 +215,7 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
                 if (dh != 0) {
                     for (u32 t = 0; t < n_bits; t++) {
                         u32 k = bits[t] * SW_HIDDEN + j;
-                        w1[k] = sw_sub_shift(w1[k], dh, lr_shift);
+                        w1[k] = sw_sub_shift_w1(w1[k], dh, lr_shift);
                     }
                     b1[j] = sw_sub_shift(b1[j], dh, lr_shift);
                 }
@@ -210,6 +228,12 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
 
 // ---------------------------------------------------------------- weights hash
 
+SW_DEVICE void sw_put_i16_be(sh_shake* s, sw_w1 v) {
+    u32 u = (u32)(unsigned short)v;
+    sh_shake_byte(s, (u8)(u >> 8));
+    sh_shake_byte(s, (u8)u);
+}
+
 SW_DEVICE void sw_put_i32_be(sh_shake* s, int v) {
     u32 u = (u32)v;
     sh_shake_byte(s, (u8)(u >> 24));
@@ -219,12 +243,12 @@ SW_DEVICE void sw_put_i32_be(sh_shake* s, int v) {
 }
 
 // SHAKE256("MATTER/WEIGHTS" ‖ n_in ‖ n_hidden ‖ w1 ‖ b1 ‖ w2 ‖ b2) — the proof.
-SW_DEVICE void sw_weights_hash(const int* w1, const int* b1, const int* w2, int b2, u8 out[32]) {
+SW_DEVICE void sw_weights_hash(const sw_w1* w1, const int* b1, const int* w2, int b2, u8 out[32]) {
     sw_tag_ctx c;
     sw_tag_begin(&c, "MATTER/WEIGHTS");
     sw_put_i32_be(&c.s, SW_N_IN);
     sw_put_i32_be(&c.s, SW_HIDDEN);
-    for (u32 k = 0; k < SW_N_IN * SW_HIDDEN; k++) sw_put_i32_be(&c.s, w1[k]);
+    for (u32 k = 0; k < SW_N_IN * SW_HIDDEN; k++) sw_put_i16_be(&c.s, w1[k]);
     for (u32 k = 0; k < SW_HIDDEN; k++) sw_put_i32_be(&c.s, b1[k]);
     for (u32 k = 0; k < SW_HIDDEN; k++) sw_put_i32_be(&c.s, w2[k]);
     sw_put_i32_be(&c.s, b2);
@@ -232,7 +256,7 @@ SW_DEVICE void sw_weights_hash(const int* w1, const int* b1, const int* w2, int 
 }
 
 // Predicted value in Q16, for a released nano doing inference.
-SW_DEVICE int sw_predict(const int* w1, const int* b1, const int* w2, int b2, const u32* bits, u32 n_bits) {
+SW_DEVICE int sw_predict(const sw_w1* w1, const int* b1, const int* w2, int b2, const u32* bits, u32 n_bits) {
     long long acc = b2;
     for (u32 j = 0; j < SW_HIDDEN; j++) {
         int h = sw_hidden(w1, b1, bits, n_bits, j);

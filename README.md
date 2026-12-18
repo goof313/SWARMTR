@@ -91,11 +91,26 @@ packaging/              Windows, Linux and HiveOS packages
 
 | | |
 |---|---|
-| Kernel vs reference | **bit-identical** on 1, 8 and 64 threads |
-| Compiles for | sm_61 → sm_120, no register spills (102 registers, 264 B shared) |
-| Reference speed | 125 ms per nano on one CPU core |
+| Kernel vs reference | **bit-identical** on 1, 4 and 16 threads, and on real Ampere and Turing cards |
+| Compiles for | sm_61 (GTX 10) → sm_120 (RTX 50), no register spills |
+| Shared memory | 32,976 bytes — fits in 48 KB on every one of them |
+| Reference speed | 38 ms per nano on one CPU core |
 
-GPU numbers come from your rigs — run `--bench` and they go here.
+## Why the weights live in shared memory
+
+The first version kept each nano's weights in global memory, and a 6-GPU rig
+showed what that costs: the CMP 30HX cards ran at 7.4 nanos/s against an RTX
+A400's 55.9, despite having 3.7x the cores. An instruction probe had already
+measured why — those cards do random global reads at 0.15x the A400's rate,
+while being 1.35x *faster* at arithmetic. The kernel was pointed at the one thing
+they are bad at.
+
+So the input layer is now int16 and 32 KB in total, held in shared memory for the
+whole of training. The loop never touches global memory, which should turn the
+CMPs from far behind to well ahead. The shape was chosen by measurement: folding
+the fingerprint from 1024 bits to 512 cost a third of the accuracy, while cutting
+hidden units from 64 to 16 cost 2.7%, so the input stays wide and the hidden
+layer is narrow.
 
 ## Building from source
 

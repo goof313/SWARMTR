@@ -51,7 +51,7 @@ use matter_train::Dataset;
 use std::sync::Arc;
 
 use crate::job;
-use crate::kernel::{cuda_source, HIDDEN, WEIGHTS_INTS};
+use crate::kernel::{cuda_source, HIDDEN, TAIL_LEN, W1_LEN};
 
 fn derr<E: std::fmt::Debug>(e: E) -> String {
     format!("{e:?}")
@@ -115,7 +115,7 @@ impl Gpu {
     /// How many nanos can be trained at once, given this card's memory.
     /// Each needs its weights plus a shuffle buffer of one u32 per row.
     pub fn max_batch(&self, n_rows: usize) -> u32 {
-        let per_nano = WEIGHTS_INTS * 4 + n_rows * 4 + 32;
+        let per_nano = W1_LEN * 2 + TAIL_LEN * 4 + n_rows * 4 + 32;
         let usable = self.free_mem().saturating_sub(256 << 20);
         ((usable / per_nano.max(1)).max(1) as u32).min(4096)
     }
@@ -137,7 +137,8 @@ impl Gpu {
         let d_val = self.stream.clone_htod(&value).map_err(derr)?;
         let flat: Vec<u8> = seeds.iter().flatten().copied().collect();
         let d_seeds = self.stream.clone_htod(&flat).map_err(derr)?;
-        let mut d_w = self.stream.alloc_zeros::<i32>(WEIGHTS_INTS * n as usize).map_err(derr)?;
+        let mut d_w = self.stream.alloc_zeros::<i16>(W1_LEN * n as usize).map_err(derr)?;
+        let mut d_tail = self.stream.alloc_zeros::<i32>(TAIL_LEN * n as usize).map_err(derr)?;
         let mut d_order = self.stream.alloc_zeros::<u32>(n_rows as usize * n as usize).map_err(derr)?;
         let mut d_hash = self.stream.alloc_zeros::<u8>(32 * n as usize).map_err(derr)?;
 
@@ -154,6 +155,7 @@ impl Gpu {
                 .arg(&hp.lr_shift)
                 .arg(&hp.init_range)
                 .arg(&mut d_w)
+                .arg(&mut d_tail)
                 .arg(&mut d_order)
                 .arg(&mut d_hash)
                 .arg(&n)

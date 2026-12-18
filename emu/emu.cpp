@@ -59,7 +59,8 @@ int main(int argc, char** argv) {
     sw_data d{row_off.data(), bits.data(), value.data(), n_rows};
 
     const size_t n_w1 = (size_t)SW_N_IN * SW_HIDDEN;
-    std::vector<int> w1(n_w1), b1(SW_HIDDEN), w2(SW_HIDDEN);
+    std::vector<sw_w1> w1(n_w1);
+    std::vector<int> b1(SW_HIDDEN), w2(SW_HIDDEN);
     std::vector<u32> order(n_rows);
     int b2 = 0;
     int hv[SW_HIDDEN];
