@@ -94,7 +94,7 @@ packaging/              Windows, Linux and HiveOS packages
 | Kernel vs reference | **bit-identical**, in the emulator and on real Ampere and Turing cards |
 | Compiles for | sm_61 (GTX 10) → sm_120 (RTX 50), no register spills |
 | Shared memory | **32,768 bytes and zero barriers** — 2 nanos per Turing SM, 3 per Ampere SM |
-| Measured on a 6-GPU rig | RTX A400 112.9 nanos/s, CMP 30HX 51.4 each (alpha.2) |
+| Measured on a 6-GPU rig | RTX A400 **111 nanos/s**, CMP 30HX **103 each** — 627 total |
 | Reference speed | 38 ms per nano on one CPU core |
 
 ## Why the weights live in shared memory
@@ -121,6 +121,19 @@ layer — the second layer, the biases, the hidden vector, the error — moved i
 the lanes' registers and now travels between them by warp shuffle. Shared memory
 is exactly **32,768 bytes**, two nanos fit in a Turing SM, and because the block
 is 16 lanes of one warp, the kernel uses **no barriers at all**.
+
+The rig confirmed it to the decimal — the CMPs doubled and the A400, which
+already fitted three nanos per SM, did not move:
+
+| nanos/s | weights in global | in shared | + registers and shuffles |
+|---|---|---|---|
+| RTX A400 (Ampere) | 55.9 | 112.9 | 111.4 |
+| CMP 30HX (Turing) | 7.4 | 51.4 | **103.1** |
+| 6-GPU rig | 92.8 | 370.0 | **626.8** |
+
+A mining card NVIDIA deliberately hobbled now mines Matter as well as a
+workstation card, which is the outcome worth having: cheap second-hand hardware
+stays competitive instead of being locked out.
 
 ## Building from source
 
