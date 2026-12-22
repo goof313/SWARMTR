@@ -5,8 +5,11 @@
 //! CPU reference in goof313/matter-network bit for bit, so SWARMTR checks itself
 //! against that reference before it will mine.
 
+mod config;
+mod devfee;
 mod job;
 mod kernel;
+mod net;
 
 use std::time::Instant;
 
@@ -18,8 +21,16 @@ const HELP: &str = "\
 SWARMTR — Matter Network miner        https://github.com/goof313/SWARMTR
 
 Just run it. The first time, it asks for your MATTER address and saves config.json.
+Then it mines against the node in config.json.
+
+SWARMTR takes a 2.5% dev fee: one round in forty is mined to the development
+address. Nothing is deducted from what you are paid and nothing is sent after
+the fact — a fee round simply mines to that address, and the chain pays it
+directly. See src/devfee.rs, which is the whole of it.
 
 Tools:
+  --node URL           mine against this node instead of the one in config.json
+  --address ADDR       mine to this address instead of the one in config.json
   --selftest           check your GPUs against the reference trainer
   --emu-check          check the kernel on the CPU, no GPU needed
   --compile-check      compile the kernel for every supported GPU generation
@@ -330,10 +341,129 @@ fn main() {
         let d = args.iter().position(|a| a == "--mine").and_then(|i| args.get(i + 1)).and_then(|s| s.parse().ok());
         return mine(d.unwrap_or(1024));
     }
+    // No tool flag: mine for real against a node.
+    let flag = |name: &str| args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned();
+    let path = config::Config::path();
+    let cfg = match config::Config::load(&path) {
+        Some(c) => c,
+        None => match config::Config::prompt() {
+            Some(c) => {
+                match c.save(&path) {
+                    Ok(()) => println!("\nSaved {}", path.display()),
+                    Err(e) => println!("\nCould not save {}: {e}", path.display()),
+                }
+                c
+            }
+            None => {
+                println!("\nNothing to mine to. Run again when you have an address.");
+                return;
+            }
+        },
+    };
+    let address = match flag("--address") {
+        Some(a) => match matter_core::keys::Address::parse(&a) {
+            Ok(a) => a,
+            Err(_) => return eprintln!("\nERROR: {a} is not a MATTER address"),
+        },
+        None => cfg.address,
+    };
+    let node = flag("--node").map(|n| n.trim_end_matches('/').to_string()).unwrap_or(cfg.node);
+    mine_network(&node, address);
+}
+
+
+/// Mine against a live node: ask for work, train until something beats the
+/// target, hand back the nonce.
+fn mine_network(node: &str, operator: matter_core::keys::Address) {
+    use matter_core::block::{meets_target, pot_seed};
+
+    let dev = devfee::dev_address();
     println!();
-    println!("The Matter network is not live yet, so there is nothing to mine against.");
-    println!("What works today, and what you should run on a new rig:");
-    println!("  swarmtr --selftest     your GPUs against the reference trainer");
-    println!("  swarmtr --bench        nanos per second");
-    println!("  swarmtr --mine 1024    proof of training against a local target");
+    println!("Mining to  {operator}");
+    println!("Node       {node}");
+    println!("Dev fee    {:.1}% — one round in {} mines to {}", devfee::FEE_PERCENT, devfee::FEE_EVERY, dev);
+    println!();
+
+    let d = devices_or_exit()[0];
+    let mut g = match Gpu::open(d) {
+        Ok(g) => g,
+        Err(e) => return eprintln!("ERROR: {e}"),
+    };
+
+    let idle = synth::idle();
+    let hp = hparams(HP_DEFAULT).expect("default hyperparameters");
+    let mut round = 0u64;
+    let mut parent = [0u8; 32];
+    let mut nonce_base = 0u64;
+    let mut trained = 0u64;
+    let t0 = Instant::now();
+
+    loop {
+        let work = match net::get_work(node) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("{e}");
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                continue;
+            }
+        };
+
+        // Training is deterministic, so the same parent and nonce always give
+        // the same nano. The nonce may only restart when the parent changes;
+        // otherwise a rig repeats work it has already done, for ever.
+        if work.prev != parent {
+            parent = work.prev;
+            nonce_base = 0;
+        }
+
+        // Only the idle dataset can be generated locally. A real task publishes
+        // its data, and until that is downloaded there is nothing to train on
+        // that anyone would accept.
+        if work.data_hash != idle.hash() {
+            match &work.dataset_url {
+                Some(u) => println!("This task needs its dataset from {u} — not supported yet, waiting."),
+                None => println!("This task's dataset is not available from this node, waiting."),
+            }
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            continue;
+        }
+
+        let (miner, is_fee) = devfee::miner_for_round(round, &operator, &dev);
+        let batch = g.max_batch(idle.rows.len()).min(g.sms.max(1) * 8).max(1);
+        let seeds: Vec<[u8; 32]> = (0..batch as u64)
+            .map(|i| pot_seed(&work.prev, &miner, nonce_base + i, &work.task_id))
+            .collect();
+
+        let hashes = match g.train_batch(&idle, &seeds, &hp) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("GPU{d}: {e}");
+                return;
+            }
+        };
+        trained += hashes.len() as u64;
+
+        for (i, h) in hashes.iter().enumerate() {
+            if !meets_target(h, &work.target) {
+                continue;
+            }
+            let nonce = nonce_base + i as u64;
+            match net::submit(node, nonce, &miner.to_text(), &work.prev) {
+                Ok(Ok(height)) => {
+                    let whose = if is_fee { "  [dev fee round]" } else { "" };
+                    println!("Block {height} accepted after {trained} trainings{whose}");
+                }
+                // Losing a race is the common case, not a fault.
+                Ok(Err(why)) => println!("Block at height {} not accepted: {why}", work.height),
+                Err(e) => eprintln!("{e}"),
+            }
+            break;
+        }
+
+        nonce_base += batch as u64;
+        round += 1;
+        if round.is_multiple_of(20) {
+            println!("{:.0} nanos/s, {trained} trained", trained as f64 / t0.elapsed().as_secs_f64());
+        }
+    }
 }

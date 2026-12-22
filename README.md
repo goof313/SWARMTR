@@ -8,10 +8,38 @@ current target is a block. There is no hash puzzle: every GPU-second goes into
 a model, and difficulty is the number of nano trainings the network performs per
 block.
 
-> **Status: Phase 2b.** The kernel is written and proven to match the reference
-> trainer bit for bit. The Matter network is not live yet, so there is nothing
-> to mine against — but `--selftest`, `--bench` and `--mine` work today and are
-> what a new rig should be checked with.
+> **Status: Phase 3.** The kernel is written and proven to match the reference
+> trainer bit for bit, and SWARMTR now mines against a live node: it asks for
+> work, trains, and submits the nonce it finds. Point it at a node with
+> `--node`. `--selftest`, `--bench` and `--mine` still work offline and are
+> what a new rig should be checked with first.
+
+## Dev fee: 2.5%
+
+SWARMTR takes **2.5%** of mining effort for the author. One round in forty is
+mined to the development address below instead of yours.
+
+```
+matter143v3t47m7r9543zrawy9963b91qmd9jc45ghc2vh92s3je3s2vs7txdndg
+```
+
+It is worth being precise about how that is paid, because it is unlike most
+miners. Nothing is deducted from what you earn, and nothing is transferred
+anywhere afterwards. Your address is bound into the seed of every nano your GPU
+trains, so a block found during a fee round simply names the development
+address as its miner, and the chain's own block reward pays it at the moment
+that block confirms. There is no transfer transaction, no extra fee, nothing
+for you to remit, and nothing SWARMTR has to be trusted to do later on.
+
+It also cannot be turned against you. Re-pointing a block you found at another
+address would change the nano's seed, which would invalidate every training
+behind it — so the fee can only ever be taken as its own separate work, never
+skimmed off yours.
+
+Blocks are a lottery, so 2.5% of effort earns 2.5% of blocks on average, not one
+block in forty exactly. The whole of the fee is
+[`src/devfee.rs`](src/devfee.rs) — about thirty lines, and worth reading before
+you run any miner, this one included.
 
 ## Install: 3 steps
 
@@ -27,6 +55,10 @@ block.
 
 **HiveOS** — flight sheet → Miner: **Custom** → Installation URL: the link to
 `swarmtr-<version>.tar.gz`. Algorithm `matter`, wallet template `%WAL%`.
+
+Your address and the node to mine against are kept in `config.json` beside the
+executable, and either can be overridden for one run with `--address` and
+`--node`.
 
 **Requirements:** an NVIDIA GPU and driver 525 or newer. No CUDA toolkit: NVIDIA's
 runtime compiler ships in the download. AMD comes later.
