@@ -21,6 +21,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Stamp the version into the binary
+        # Without this the binary reports whatever Cargo.toml happened to say
+        # when it was last edited: every release after 0.1.0-alpha.3 announced
+        # itself as alpha.3. For a miner whose kernel has to agree with
+        # consensus exactly, a rig that cannot tell you which build it is
+        # running is a real problem.
+        run: |
+          V=${VERSION#v}
+          sed -i "0,/^version = .*/s//version = \"$V\"/" Cargo.toml
+          grep -m1 '^version' Cargo.toml
       - name: Build (glibc 2.27, runs on HiveOS and older distros)
         run: |
           pip install --quiet ziglang cargo-zigbuild
@@ -50,6 +60,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Stamp the version into the binary
+        # Without this the binary reports whatever Cargo.toml happened to say
+        # when it was last edited: every release after 0.1.0-alpha.3 announced
+        # itself as alpha.3. For a miner whose kernel has to agree with
+        # consensus exactly, a rig that cannot tell you which build it is
+        # running is a real problem.
+        run: |
+          V=${VERSION#v}
+          sed -i "0,/^version = .*/s//version = \"$V\"/" Cargo.toml
+          grep -m1 '^version' Cargo.toml
       - run: cargo build --release
       - name: Package
         run: |
