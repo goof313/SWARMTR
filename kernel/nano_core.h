@@ -30,8 +30,24 @@ SW_DEVICE long long sw_asr(long long v, u32 n) {
     return v < 0 ? ~((~v) >> n) : (v >> n);
 }
 
+// Divide by a power of two, rounding to nearest and symmetrically about zero.
+//
+// sw_asr rounds toward negative infinity. That is deterministic, which is what
+// consensus needs, but it is not symmetric: at lr_shift 9 a gradient of +1
+// shifts to 0 and moves nothing, while -1 shifts to -1 and moves a weight a
+// whole unit. Every sub-quantum negative gradient then nudges its weight one way
+// and every positive one is discarded, and across millions of updates the weight
+// matrix ratchets until the nano stops responding to its labels altogether. The
+// reference trainer was corrected for this, so the kernel must be too, or every
+// nano it produces hashes differently and every block it finds is rejected.
+SW_DEVICE long long sw_shr_round(long long v, u32 shift) {
+    if (shift == 0) return v;
+    long long half = 1LL << (shift - 1);
+    return v >= 0 ? sw_asr(v + half, shift) : -sw_asr(half - v, shift);
+}
+
 SW_DEVICE int sw_sub_shift(int v, long long g, u32 shift) {
-    long long r = (long long)v - sw_asr(g, shift);
+    long long r = (long long)v - sw_shr_round(g, shift);
     if (r > 2147483647LL) r = 2147483647LL;
     if (r < -2147483648LL) r = -2147483648LL;
     return (int)r;
@@ -40,7 +56,7 @@ SW_DEVICE int sw_sub_shift(int v, long long g, u32 shift) {
 // The same, clamped to int16. Trained weights sit far inside this range, so the
 // clamp is a guard, but it must saturate identically everywhere rather than wrap.
 SW_DEVICE sw_w1 sw_sub_shift_w1(sw_w1 v, long long g, u32 shift) {
-    long long r = (long long)v - sw_asr(g, shift);
+    long long r = (long long)v - sw_shr_round(g, shift);
     if (r > 32767LL) r = 32767LL;
     if (r < -32768LL) r = -32768LL;
     return (sw_w1)r;
@@ -242,10 +258,10 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
         if (e == 0) continue;
 
         // Backward: per-lane and independent, so it parallelises exactly.
-        long long g2 = sw_asr(e * (long long)my_hv, SW_SHIFT);
+        long long g2 = sw_shr_round(e * (long long)my_hv, SW_SHIFT);
         my_w2 = sw_sub_shift(my_w2, g2, lr_shift);
         if (my_hv > 0) {
-            long long dh = sw_asr(e * (long long)my_w2, SW_SHIFT);
+            long long dh = sw_shr_round(e * (long long)my_w2, SW_SHIFT);
             if (dh != 0) {
                 for (u32 t = 0; t < n_bits; t++) {
                     u32 k = bits[t] * SW_HIDDEN + tid;
