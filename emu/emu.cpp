@@ -50,7 +50,10 @@ int main(int argc, char** argv) {
     rd(f, hdr, 5);
     int init_range;
     rd(f, &init_range, 1);
+    u32 sched[4];
+    rd(f, sched, 4);
     u32 n_rows = hdr[0], n_bits_total = hdr[1], n_nanos = hdr[2], steps = hdr[3], lr_shift = hdr[4];
+    u32 val_shift = sched[0], eval_every = sched[1], decay_shift = sched[2], decay_every = sched[3];
 
     std::vector<u32> row_off(n_rows + 1), bits(n_bits_total);
     std::vector<int> value(n_rows);
@@ -66,7 +69,9 @@ int main(int argc, char** argv) {
     const size_t n_w1 = (size_t)SW_N_IN * SW_HIDDEN;
     std::vector<sw_w1> w1(n_w1);
     std::vector<int> tail(2 * SW_HIDDEN + 1);
-    std::vector<u32> order(n_rows);
+    // Scratch the kernel needs: a permutation for the validation split, a visit
+    // order, and the pairs the stopping rule judges on.
+    std::vector<u32> scratch(SW_SCRATCH_WORDS(n_rows));
 
     std::barrier<> bar(threads);
     sw_emu_bar = &bar;
@@ -77,8 +82,8 @@ int main(int argc, char** argv) {
         for (u32 t = 0; t < threads; t++) {
             ts.emplace_back([&, t] {
                 sw_emu_lane = t;
-                sw_train_nano(&d, seeds.data() + (size_t)nano * 32, steps, lr_shift, init_range, w1.data(),
-                              order.data(), t, h, tail.data());
+                sw_train_nano(&d, seeds.data() + (size_t)nano * 32, steps, lr_shift, init_range, val_shift,
+                              eval_every, decay_shift, decay_every, w1.data(), scratch.data(), t, h, tail.data());
             });
         }
         for (auto& x : ts) x.join();

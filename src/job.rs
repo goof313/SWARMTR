@@ -19,6 +19,12 @@ pub fn encode(data: &Dataset, seeds: &[[u8; 32]], hp: &HParams) -> Vec<u8> {
     u32s(hp.steps, &mut b);
     u32s(hp.lr_shift, &mut b);
     b.extend_from_slice(&hp.init_range.to_le_bytes());
+    // The validated schedule's parameters. Without these the emulator could
+    // only ever check the fixed-length loop, which is not the one worth mining.
+    u32s(hp.val_shift, &mut b);
+    u32s(hp.eval_every, &mut b);
+    u32s(hp.decay_shift, &mut b);
+    u32s(hp.decay_every, &mut b);
 
     let mut off = 0u32;
     b.extend_from_slice(&off.to_le_bytes());

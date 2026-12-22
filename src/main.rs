@@ -55,6 +55,13 @@ fn check_case(n_rows: usize, n_nanos: u32, hparam_id: u16) -> (Dataset, Vec<[u8;
 
 /// What the reference says the weights hashes must be.
 fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<String> {
+    reference_hashes_with(data, seeds, hparam_id, hparams(hparam_id).expect("known schedule"))
+}
+
+/// The same, for a schedule with a step count the table does not name. The
+/// emulator is slow — sixteen threads through two barriers per shuffle — so the
+/// equivalence check runs short versions of the real schedules.
+fn reference_hashes_with(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16, hp: HParams) -> Vec<String> {
     seeds
         .iter()
         .map(|s| {
@@ -70,7 +77,8 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<S
             // HP_DEFAULT here regardless meant the reference trained the
             // fixed-length schedule while the GPU trained whatever was asked
             // for, and reported working cards as disagreeing with it.
-            let w = matter_train::train(data, &spec, matter_train::ARCH_FP1024_H16, hparam_id).expect("reference");
+            let w = matter_train::train_explicit(data, &spec, matter_train::arch(matter_train::ARCH_FP1024_H16).expect("known arch"), hp)
+                .expect("reference");
             hex(&w.hash())
         })
         .collect()
@@ -80,11 +88,8 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<S
 /// no GPU, so it runs in CI on every change: if the kernel and the reference
 /// ever disagree, the build fails instead of the chain splitting.
 fn emu_check() {
-    let (data, seeds, hp) = check_case(400, 3, HP_DEFAULT);
     let dir = std::env::temp_dir().join(format!("swarmtr-emu-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
-    let job_path = dir.join("job.bin");
-    std::fs::write(&job_path, job::encode(&data, &seeds, &hp)).expect("write job");
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let exe = dir.join("emu");
@@ -101,32 +106,54 @@ fn emu_check() {
         std::process::exit(1);
     }
 
-    println!("Reference: training {} nanos on {} rows…", seeds.len(), data.rows.len());
-    let t = Instant::now();
-    let want = reference_hashes(&data, &seeds, HP_DEFAULT);
-    println!("  {:.1?}\n", t.elapsed());
+    // Both schedules, and more than one length each.
+    //
+    // The fixed-length loop alone is not what a miner would run: a nano trained
+    // that way memorises its rows and transfers nothing, so the schedule worth
+    // checking is the validated one — a seed-drawn split, held-out pairs scored
+    // as training goes, and a second pass retrained for whatever length
+    // validated best. A kernel can agree on the first and disagree on the
+    // second, and the lengths matter because a disagreement that only shows up
+    // after a reshuffle or a decay step would otherwise pass unnoticed.
+    let real = hparams(matter_train::HP_EARLY_STOP).expect("the validated schedule exists");
+    let plain = hparams(HP_DEFAULT).expect("the fixed-length schedule exists");
+    let cases: [(&str, HParams); 4] = [
+        ("fixed-length, 2k steps", HParams { steps: 2_000, ..plain }),
+        ("fixed-length, 6k steps", HParams { steps: 6_000, ..plain }),
+        ("validated, 2k steps", HParams { steps: 2_000, eval_every: 250, ..real }),
+        ("validated, 6k steps", HParams { steps: 6_000, eval_every: 250, ..real }),
+    ];
 
-    // The kernel is warp-synchronous: 16 lanes, on the GPU and in the emulator.
-    let t = Instant::now();
-    let r = std::process::Command::new(&exe).arg(&job_path).output().expect("run emu");
-    let got: Vec<String> = String::from_utf8_lossy(&r.stdout).lines().map(|l| l.trim().to_string()).collect();
-    let failed = got != want;
-    if failed {
-        println!("kernel on 16 lanes: MISMATCH");
-        for (i, (a, b)) in want.iter().zip(got.iter().chain(core::iter::repeat(&String::new()))).enumerate() {
-            if a != b {
-                println!("  nano {i}: reference {a}\n          kernel    {b}");
+    let mut failed = false;
+    for (label, hp) in cases {
+        let (data, seeds, _) = check_case(400, 3, HP_DEFAULT);
+        let id = if hp.val_shift > 0 { matter_train::HP_EARLY_STOP } else { HP_DEFAULT };
+        let job_path = dir.join("job.bin");
+        std::fs::write(&job_path, job::encode(&data, &seeds, &hp)).expect("write job");
+
+        let want = reference_hashes_with(&data, &seeds, id, hp);
+        let t = Instant::now();
+        let r = std::process::Command::new(&exe).arg(&job_path).output().expect("run emu");
+        let got: Vec<String> = String::from_utf8_lossy(&r.stdout).lines().map(|l| l.trim().to_string()).collect();
+        if got == want {
+            println!("{label}: matches the reference ({:.1?})", t.elapsed());
+        } else {
+            failed = true;
+            println!("{label}: MISMATCH");
+            for (i, (a, b)) in want.iter().zip(got.iter().chain(core::iter::repeat(&String::new()))).enumerate() {
+                if a != b {
+                    println!("  nano {i}: reference {a}\n          kernel    {b}");
+                }
             }
         }
-    } else {
-        println!("kernel on 16 lanes: matches the reference ({:.1?})", t.elapsed());
     }
-    let _ = std::fs::remove_dir_all(&dir);
+
+    std::fs::remove_dir_all(&dir).ok();
     if failed {
-        eprintln!("\nThe kernel does not agree with the reference. It must not mine.");
+        eprintln!("\nThe kernel does not agree with the reference trainer.");
         std::process::exit(1);
     }
-    println!("\nEMULATOR CHECK PASSED — the kernel computes consensus exactly.");
+    println!("\nThe kernel agrees with the reference on both schedules.");
 }
 
 fn compile_check() {
