@@ -64,9 +64,13 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<S
                 arch_id: matter_train::ARCH_FP1024_H16,
                 hparam_id,
                 data_hash: data.hash(),
-                code_version: 1,
+                code_version: matter_core::types::TRAINER_CODE_VERSION,
             };
-            let w = matter_train::train(data, &spec, matter_train::ARCH_FP1024_H16, HP_DEFAULT).expect("reference");
+            // The schedule being checked, not a hardcoded one. Passing
+            // HP_DEFAULT here regardless meant the reference trained the
+            // fixed-length schedule while the GPU trained whatever was asked
+            // for, and reported working cards as disagreeing with it.
+            let w = matter_train::train(data, &spec, matter_train::ARCH_FP1024_H16, hparam_id).expect("reference");
             hex(&w.hash())
         })
         .collect()
@@ -478,5 +482,44 @@ fn mine_network(node: &str, operator: matter_core::keys::Address) {
         if round.is_multiple_of(20) {
             println!("{:.0} nanos/s, {trained} trained", trained as f64 / t0.elapsed().as_secs_f64());
         }
+    }
+}
+
+#[cfg(test)]
+mod selftest_checks {
+    use super::*;
+
+    /// The reference must train the schedule it is asked about.
+    ///
+    /// It used to pass HP_DEFAULT to the trainer whatever it was handed, so
+    /// checking the validated schedule compared a GPU running that schedule
+    /// against a reference running the fixed-length one. Five working cards were
+    /// told not to mine, and it looked exactly like a kernel bug: every GPU
+    /// agreed with every other and disagreed with the reference.
+    ///
+    /// matter-train now refuses a spec that contradicts its arguments, so the
+    /// old mistake would panic rather than mislead. This checks the behaviour
+    /// directly as well, because the next such slip might not contradict
+    /// anything.
+    #[test]
+    fn the_reference_honours_the_schedule_it_is_given() {
+        let (data, seeds, _) = check_case(200, 2, HP_DEFAULT);
+        let fixed = reference_hashes(&data, &seeds, HP_DEFAULT);
+        let validated = reference_hashes(&data, &seeds, matter_train::HP_EARLY_STOP);
+        assert_eq!(fixed.len(), 2);
+        assert_ne!(
+            fixed, validated,
+            "the two schedules must train different models, or the self-test proves nothing"
+        );
+    }
+
+    /// And both schedules must be ones the trainer actually implements, or the
+    /// self-test would pass by never running.
+    #[test]
+    fn both_checked_schedules_exist() {
+        assert!(hparams(HP_DEFAULT).is_some());
+        let validated = hparams(matter_train::HP_EARLY_STOP).expect("the validated schedule exists");
+        assert!(validated.val_shift > 0, "it must hold rows back");
+        assert!(validated.eval_every > 0, "and actually evaluate");
     }
 }
