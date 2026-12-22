@@ -30,6 +30,11 @@ fn build_emulator(dir: &Path) -> Option<PathBuf> {
 #include "{p}/nano_core.h"
 #include "{p}/entry_cpu.h"
 #include <cstdio>
+#ifdef SW_DEBUG_SCORES
+void sw_dbg_score(unsigned step, int score, unsigned n_pairs) {{
+    fprintf(stderr, "KERNEL step %u score %d pairs %u\n", step, score, n_pairs);
+}}
+#endif
 #include <cstdlib>
 
 int main(int argc, char** argv) {{
@@ -39,9 +44,13 @@ int main(int argc, char** argv) {{
     u32 steps = (u32)atoi(argv[3]);
     u32 lr_shift = (u32)atoi(argv[4]);
     int init_range = atoi(argv[5]);
+    u32 val_shift = (u32)atoi(argv[6]);
+    u32 eval_every = (u32)atoi(argv[7]);
+    u32 decay_shift = (u32)atoi(argv[8]);
+    u32 decay_every = (u32)atoi(argv[9]);
     u8 seed[32];
     for (int i = 0; i < 32; i++) {{
-        unsigned v; sscanf(argv[6] + 2 * i, "%2x", &v); seed[i] = (u8)v;
+        unsigned v; sscanf(argv[10] + 2 * i, "%2x", &v); seed[i] = (u8)v;
     }}
     // The dataset arrives on stdin as raw little-endian words, so this harness
     // never has to agree with the reference about how to generate one.
@@ -54,7 +63,8 @@ int main(int argc, char** argv) {{
 
     u8 h[32];
     int tail[2 * SW_HIDDEN + 1];
-    int rc = sw_emulate_nano(row_off, bits, value, n_rows, seed, steps, lr_shift, init_range, h, tail, 0);
+    int rc = sw_emulate_nano(row_off, bits, value, n_rows, seed, steps, lr_shift, init_range, val_shift, eval_every,
+                             decay_shift, decay_every, h, tail, 0);
     if (rc) return rc;
     for (int i = 0; i < 32; i++) printf("%02x", h[i]);
     printf("\n");
@@ -68,7 +78,7 @@ int main(int argc, char** argv) {{
 
     let out = dir.join("emulate");
     let st = Command::new("c++")
-        .args(["-O2", "-std=c++17", "-D_GNU_SOURCE", "-pthread", "-o"])
+        .args(["-O2", "-std=c++17", "-D_GNU_SOURCE", "-DSW_DEBUG_SCORES", "-pthread", "-o"])
         .arg(&out)
         .arg(&main)
         .output()
@@ -143,6 +153,10 @@ fn run(exe: &Path, rows: u32, per: u32, hp: &HParams, seed: [u8; 32], payload: &
             hp.steps.to_string(),
             hp.lr_shift.to_string(),
             hp.init_range.to_string(),
+            hp.val_shift.to_string(),
+            hp.eval_every.to_string(),
+            hp.decay_shift.to_string(),
+            hp.decay_every.to_string(),
             hex(&seed),
         ])
         .stdin(std::process::Stdio::piped())
@@ -178,6 +192,62 @@ fn the_kernel_reproduces_the_reference_trainer() {
         let got = run(&exe, data.rows.len() as u32, per as u32, &hp, seed, &payload);
         assert_eq!(got, want, "kernel and reference disagree after {steps} steps");
     }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+
+/// The validated schedule, which is the one worth mining.
+///
+/// Early stopping is what makes a nano worth anything: trained to a fixed
+/// length the model memorises its rows and transfers nothing. The kernel has to
+/// reproduce the whole of it — the validation split drawn from the seed, the
+/// pairs chosen from it, the concordance check every so often, and the second
+/// pass retrained on every row for whatever length validated best — and agree
+/// with the reference on the final weights hash, or a miner running it finds
+/// blocks that no node will accept.
+#[test]
+fn the_kernel_reproduces_the_validated_schedule() {
+    let dir = std::env::temp_dir().join(format!("swarmtr-sched-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let Some(exe) = build_emulator(&dir) else {
+        eprintln!("no C++ compiler here, so the kernel could not be checked");
+        return;
+    };
+
+    let per = 48usize;
+    let raw = synth::dataset(tagged("MATTER/TEST", &[b"sdata"]), 300, 0);
+    let (payload, data) = fixed_width(&raw, per);
+
+    // The real schedule's shape, with a step ceiling the emulator can reach:
+    // sixteen threads through two barriers per shuffle are not quick, and a
+    // disagreement shows up in hundreds of steps as surely as in hundreds of
+    // thousands.
+    let real = hparams(matter_train::HP_EARLY_STOP).expect("the validated schedule exists");
+    assert!(real.val_shift > 0, "it must actually hold rows back");
+    for steps in [300u32, 700, 1_200] {
+        // One evaluation, at the very end, so best_steps is forced to `steps`
+        // on both sides and only the two-pass mechanics are under test.
+        // The real schedule's own decay and a short evaluation interval, so
+        // several evaluations happen and the stopping point is genuinely chosen
+        // rather than forced.
+        let hp = HParams { steps, eval_every: 100, ..real };
+        let seed = tagged("MATTER/TEST", &[b"sseed", &steps.to_be_bytes()]);
+        let want = reference_hash(&data, seed, hp);
+        let got = run(&exe, data.rows.len() as u32, per as u32, &hp, seed, &payload);
+        assert_eq!(got, want, "kernel and reference disagree on the validated schedule at {steps} steps");
+    }
+
+    // And the two schedules must not collapse into the same thing: if early
+    // stopping made no difference the test above would pass for nothing.
+    let seed = tagged("MATTER/TEST", &[b"distinct"]);
+    let plain = HParams { steps: 1_200, ..hparams(HP_DEFAULT).unwrap() };
+    let stopped = HParams { steps: 1_200, eval_every: 100, ..real };
+    assert_ne!(
+        reference_hash(&data, seed, plain),
+        reference_hash(&data, seed, stopped),
+        "the validated schedule should train a different model from the fixed-length one"
+    );
 
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -8,8 +8,9 @@
 // can keep the ones worth keeping; the hash is taken from shared memory.
 extern "C" __global__ void sw_train_batch(const u32* __restrict__ row_off, const u32* __restrict__ bits,
                                           const int* __restrict__ value, u32 n_rows, const u8* __restrict__ seeds,
-                                          u32 steps, u32 lr_shift, int init_range, sw_w1* __restrict__ weights,
-                                          int* __restrict__ tail, u32* __restrict__ order_scratch,
+                                          u32 steps, u32 lr_shift, int init_range, u32 val_shift, u32 eval_every,
+                                          u32 decay_shift, u32 decay_every, sw_w1* __restrict__ weights,
+                                          int* __restrict__ tail, u32* __restrict__ scratch,
                                           u8* __restrict__ hashes, u32 count) {
     // Exactly 32 KB, and the only shared memory this kernel uses. Two of these
     // fit in a Turing SM's 64 KB; three in an Ampere SM's 100 KB.
@@ -25,8 +26,9 @@ extern "C" __global__ void sw_train_batch(const u32* __restrict__ row_off, const
     d.n_rows = n_rows;
 
     int* t = tail + (u64)nano * (2 * SW_HIDDEN + 1);
-    sw_train_nano(&d, seeds + (u64)nano * 32, steps, lr_shift, init_range, w1, order_scratch + (u64)nano * n_rows,
-                  threadIdx.x, hashes + (u64)nano * 32, t);
+    sw_train_nano(&d, seeds + (u64)nano * 32, steps, lr_shift, init_range, val_shift, eval_every, decay_shift,
+                  decay_every, w1, scratch + (u64)nano * SW_SCRATCH_WORDS(n_rows), threadIdx.x,
+                  hashes + (u64)nano * 32, t);
 
     // Keep the trained input layer so the host can use the nanos worth keeping.
     sw_w1* out = weights + (u64)nano * SW_N_IN * SW_HIDDEN;

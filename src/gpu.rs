@@ -51,6 +51,7 @@ use matter_train::Dataset;
 use std::sync::Arc;
 
 use crate::job;
+use matter_train::VAL_PAIRS;
 use crate::kernel::{cuda_source, HIDDEN, TAIL_LEN, W1_LEN};
 
 fn derr<E: std::fmt::Debug>(e: E) -> String {
@@ -115,7 +116,11 @@ impl Gpu {
     /// How many nanos can be trained at once, given this card's memory.
     /// Each needs its weights plus a shuffle buffer of one u32 per row.
     pub fn max_batch(&self, n_rows: usize) -> u32 {
-        let per_nano = W1_LEN * 2 + TAIL_LEN * 4 + n_rows * 4 + 32;
+        // Weights, the narrow layer, the hash, and the scratch the validated
+        // schedule needs: a permutation, a visit order and the validation pairs.
+        // Understating this is how a rig runs the card out of memory mid-batch.
+        let scratch = (2 * n_rows + 2 * VAL_PAIRS) * 4;
+        let per_nano = W1_LEN * 2 + TAIL_LEN * 4 + scratch + 32;
         let usable = self.free_mem().saturating_sub(256 << 20);
         ((usable / per_nano.max(1)).max(1) as u32).min(4096)
     }
@@ -139,7 +144,11 @@ impl Gpu {
         let d_seeds = self.stream.clone_htod(&flat).map_err(derr)?;
         let mut d_w = self.stream.alloc_zeros::<i16>(W1_LEN * n as usize).map_err(derr)?;
         let mut d_tail = self.stream.alloc_zeros::<i32>(TAIL_LEN * n as usize).map_err(derr)?;
-        let mut d_order = self.stream.alloc_zeros::<u32>(n_rows as usize * n as usize).map_err(derr)?;
+        // Scratch per nano: a permutation for the validation split, a visit
+        // order, and the pairs the stopping rule judges on. Must match
+        // SW_SCRATCH_WORDS in the kernel.
+        let scratch_words = 2 * n_rows as usize + 2 * VAL_PAIRS;
+        let mut d_scratch = self.stream.alloc_zeros::<u32>(scratch_words * n as usize).map_err(derr)?;
         let mut d_hash = self.stream.alloc_zeros::<u8>(32 * n as usize).map_err(derr)?;
 
         let cfg = LaunchConfig { grid_dim: (n, 1, 1), block_dim: (HIDDEN, 1, 1), shared_mem_bytes: 0 };
@@ -154,9 +163,13 @@ impl Gpu {
                 .arg(&hp.steps)
                 .arg(&hp.lr_shift)
                 .arg(&hp.init_range)
+                .arg(&hp.val_shift)
+                .arg(&hp.eval_every)
+                .arg(&hp.decay_shift)
+                .arg(&hp.decay_every)
                 .arg(&mut d_w)
                 .arg(&mut d_tail)
-                .arg(&mut d_order)
+                .arg(&mut d_scratch)
                 .arg(&mut d_hash)
                 .arg(&n)
                 .launch(cfg)

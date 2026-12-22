@@ -31,7 +31,7 @@ directly. See src/devfee.rs, which is the whole of it.
 Tools:
   --node URL           mine against this node instead of the one in config.json
   --address ADDR       mine to this address instead of the one in config.json
-  --selftest           check your GPUs against the reference trainer
+  --selftest           check your GPUs against the reference trainer, on both schedules
   --emu-check          check the kernel on the CPU, no GPU needed
   --compile-check      compile the kernel for every supported GPU generation
   --bench              nanos per second on each GPU
@@ -46,15 +46,15 @@ fn seed(tag: &str) -> [u8; 32] {
 
 /// The dataset and seeds both the emulator and the GPU are checked against.
 /// Small on purpose: a check should take seconds, not minutes.
-fn check_case(n_rows: usize, n_nanos: u32) -> (Dataset, Vec<[u8; 32]>, HParams) {
+fn check_case(n_rows: usize, n_nanos: u32, hparam_id: u16) -> (Dataset, Vec<[u8; 32]>, HParams) {
     let cutoff = 1_767_225_600u64;
     let (train_set, _) = synth::dataset(seed("demo"), n_rows, cutoff).back_dated_split(cutoff);
     let seeds: Vec<[u8; 32]> = (0..n_nanos).map(|k| tagged("MATTER/SWARM", &[&k.to_be_bytes()])).collect();
-    (train_set, seeds, hparams(HP_DEFAULT).unwrap())
+    (train_set, seeds, hparams(hparam_id).unwrap())
 }
 
 /// What the reference says the weights hashes must be.
-fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]]) -> Vec<String> {
+fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<String> {
     seeds
         .iter()
         .map(|s| {
@@ -62,7 +62,7 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]]) -> Vec<String> {
                 task_id: seed("task"),
                 seed: *s,
                 arch_id: matter_train::ARCH_FP1024_H16,
-                hparam_id: HP_DEFAULT,
+                hparam_id,
                 data_hash: data.hash(),
                 code_version: 1,
             };
@@ -76,7 +76,7 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]]) -> Vec<String> {
 /// no GPU, so it runs in CI on every change: if the kernel and the reference
 /// ever disagree, the build fails instead of the chain splitting.
 fn emu_check() {
-    let (data, seeds, hp) = check_case(400, 3);
+    let (data, seeds, hp) = check_case(400, 3, HP_DEFAULT);
     let dir = std::env::temp_dir().join(format!("swarmtr-emu-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let job_path = dir.join("job.bin");
@@ -99,7 +99,7 @@ fn emu_check() {
 
     println!("Reference: training {} nanos on {} rows…", seeds.len(), data.rows.len());
     let t = Instant::now();
-    let want = reference_hashes(&data, &seeds);
+    let want = reference_hashes(&data, &seeds, HP_DEFAULT);
     println!("  {:.1?}\n", t.elapsed());
 
     // The kernel is warp-synchronous: 16 lanes, on the GPU and in the emulator.
@@ -189,53 +189,66 @@ fn devices_or_exit() -> Vec<usize> {
 /// Compare each GPU against the reference trainer. A card that disagrees must
 /// never mine: its blocks would be rejected and its findings struck.
 fn selftest() {
-    let (data, seeds, hp) = check_case(400, 4);
-    println!("Reference: training {} nanos on {} rows on the CPU…", seeds.len(), data.rows.len());
-    let t = Instant::now();
-    let want = reference_hashes(&data, &seeds);
-    println!("  {:.1?}\n", t.elapsed());
+    // Both schedules, because a card has to reproduce whichever one the network
+    // asks for. The validated one is the harder test by far: it holds rows back
+    // from the seed, scores held-out pairs as it goes, picks its own stopping
+    // point and then retrains from scratch for that long. A card that agrees on
+    // the fixed-length schedule can still disagree on that one, and a
+    // disagreement is not a slight inaccuracy — the weights hash is a consensus
+    // value, so every block such a card finds is rejected.
+    let cases: [(&str, u16); 2] =
+        [("fixed-length", HP_DEFAULT), ("validated early stopping", matter_train::HP_EARLY_STOP)];
 
     let mut failed = false;
-    for d in devices_or_exit() {
-        let mut g = match Gpu::open(d) {
-            Ok(g) => g,
-            Err(e) => {
-                failed = true;
-                println!("GPU{d}: cannot open ({e})");
-                continue;
-            }
-        };
-        print!("GPU{d} {}: ", g.name);
-        match g.train_batch(&data, &seeds, &hp) {
-            Ok(h) => {
-                let got: Vec<String> = h.iter().map(|x| hex(x)).collect();
-                if got == want {
-                    println!("PASS (kernel compiled in {:.1}s)", g.last_compile_secs);
-                } else {
+    for (label, id) in cases {
+        let (data, seeds, hp) = check_case(400, 4, id);
+        println!("Reference ({label}): training {} nanos on {} rows on the CPU…", seeds.len(), data.rows.len());
+        let t = Instant::now();
+        let want = reference_hashes(&data, &seeds, id);
+        println!("  {:.1?}\n", t.elapsed());
+
+        for d in devices_or_exit() {
+            let mut g = match Gpu::open(d) {
+                Ok(g) => g,
+                Err(e) => {
                     failed = true;
-                    println!("FAIL");
-                    for (i, (a, b)) in want.iter().zip(&got).enumerate() {
-                        if a != b {
-                            println!("  nano {i}: reference {a}\n          this GPU  {b}");
+                    println!("GPU{d}: cannot open ({e})");
+                    continue;
+                }
+            };
+            print!("GPU{d} {} [{label}]: ", g.name);
+            match g.train_batch(&data, &seeds, &hp) {
+                Ok(h) => {
+                    let got: Vec<String> = h.iter().map(|x| hex(x)).collect();
+                    if got == want {
+                        println!("PASS (kernel compiled in {:.1}s)", g.last_compile_secs);
+                    } else {
+                        failed = true;
+                        println!("FAIL");
+                        for (i, (a, b)) in want.iter().zip(&got).enumerate() {
+                            if a != b {
+                                println!("  nano {i}: reference {a}\n          this GPU  {b}");
+                            }
                         }
                     }
                 }
-            }
-            Err(e) => {
-                failed = true;
-                println!("FAIL — {e}");
+                Err(e) => {
+                    failed = true;
+                    println!("FAIL — {e}");
+                }
             }
         }
+        println!();
     }
     if failed {
-        eprintln!("\nA GPU does not agree with the reference. Do not mine on it.");
+        eprintln!("A GPU does not agree with the reference. Do not mine on it.");
         std::process::exit(1);
     }
-    println!("\nAll good: your GPUs train nanos exactly like the reference.");
+    println!("All good: your GPUs train nanos exactly like the reference, on both schedules.");
 }
 
 fn bench() {
-    let (data, _, hp) = check_case(2_000, 1);
+    let (data, _, hp) = check_case(2_000, 1, HP_DEFAULT);
     println!("Training nanos on {} rows (the real epoch size)\n", data.rows.len());
     let mut total = 0.0;
     for d in devices_or_exit() {
@@ -272,7 +285,7 @@ fn bench() {
 /// before the network exists.
 fn mine(difficulty: u64) {
     use matter_core::block::{meets_target, pot_seed, target_from_difficulty};
-    let (data, _, hp) = check_case(1_000, 1);
+    let (data, _, hp) = check_case(1_000, 1, HP_DEFAULT);
     let target = target_from_difficulty(difficulty);
     let miner = matter_core::keys::SecretKey::from_seed(seed("alice")).address();
     let prev = seed("prev-block");

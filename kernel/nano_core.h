@@ -173,8 +173,15 @@ SW_DEVICE int sw_hidden(const sw_w1* w1, const int* b1, const u32* bits, u32 n_b
     return (int)acc;
 }
 
+#ifdef SW_DEBUG_SCORES
+// Only compiled for the CPU equivalence test, so a disagreement between the
+// kernel and the reference can be located at the evaluation that caused it.
+void sw_dbg_score(unsigned step, int score, unsigned n_pairs);
+#endif
+
 // Defined below, after the hash helpers.
 SW_DEVICE void sw_weights_hash(const sw_w1* w1, const int* b1, const int* w2, int b2, u8 out[32]);
+SW_DEVICE int sw_predict(const sw_w1* w1, const int* b1, const int* w2, int b2, const u32* bits, u32 n_bits);
 
 // Trains one nano. Must be called by exactly SW_HIDDEN threads of one warp.
 //
@@ -186,11 +193,20 @@ SW_DEVICE void sw_weights_hash(const sw_w1* w1, const int* b1, const int* w2, in
 // every barrier with warp-synchronous execution.
 //
 // `w1` is shared, `order` and `out_*` are global. Lane j owns hidden unit j.
-SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range, sw_w1* w1,
-                             u32* order, u32 tid, u8 out_hash[32], int* out_tail) {
-    // Lane-owned state.
-    int my_b1 = 0, my_w2 = 0, b2 = 0;
+// How many validation pairs the stopping rule judges on. Must match
+// matter_train::VAL_PAIRS.
+#define SW_VAL_PAIRS 2048u
 
+// Scratch words each nano needs, beyond the weights: a permutation for the
+// validation split, a visit order, and the pairs.
+#define SW_SCRATCH_WORDS(n_rows) (2u * (n_rows) + 2u * SW_VAL_PAIRS)
+
+// Initial weights for a seed. Pass two restarts from exactly here, so this is
+// called twice and must give the same answer both times.
+SW_DEVICE void sw_init_nano(const u8 seed[32], int init_range, sw_w1* w1, int* my_b1, int* my_w2, int* b2, u32 tid) {
+    *my_b1 = 0;
+    *my_w2 = 0;
+    *b2 = 0;
     if (tid == 0) {
         sw_stream st;
         sw_stream_init(&st, "MATTER/INIT", seed);
@@ -200,40 +216,114 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
         for (u32 j = 0; j < SW_HIDDEN; j++) {
             int v = sw_centered(&st, init_range);
             v = SW_SHFL(v, 0);
-            if (tid == j) my_b1 = v;
+            if (tid == j) *my_b1 = v;
         }
         for (u32 j = 0; j < SW_HIDDEN; j++) {
             int v = sw_centered(&st, init_range);
             v = SW_SHFL(v, 0);
-            if (tid == j) my_w2 = v;
+            if (tid == j) *my_w2 = v;
         }
-        for (u32 k = 0; k < d->n_rows; k++) order[k] = k;
     } else {
         // The other lanes must take part in every shuffle lane 0 issues.
         for (u32 j = 0; j < SW_HIDDEN; j++) {
             int v = SW_SHFL(0, 0);
-            if (tid == j) my_b1 = v;
+            if (tid == j) *my_b1 = v;
         }
         for (u32 j = 0; j < SW_HIDDEN; j++) {
             int v = SW_SHFL(0, 0);
-            if (tid == j) my_w2 = v;
+            if (tid == j) *my_w2 = v;
         }
     }
     SW_SYNC();
+}
+
+// Pairs of validation rows whose scored values differ, chosen from the seed.
+//
+// Fixed before training starts, so every evaluation answers the same question.
+// Pairs with equal values are skipped: they cannot be got right or wrong.
+SW_DEVICE u32 sw_val_pairs(const sw_data* d, const u32* val, u32 n_val, const u8 seed[32], u32* out, u32 want) {
+    if (n_val < 2) return 0;
+    sw_stream st;
+    sw_stream_init(&st, "MATTER/VALPAIRS", seed);
+    u32 got = 0;
+    for (u32 tries = 0; tries < want * 4 && got < want; tries++) {
+        u32 a = val[sw_below(&st, n_val)];
+        u32 b = val[sw_below(&st, n_val)];
+        if (a == b) continue;
+        if (d->value[a] == d->value[b]) continue;
+        out[2 * got] = a;
+        out[2 * got + 1] = b;
+        got++;
+    }
+    return got;
+}
+
+// How many of those pairs the model puts in the right order, as concordant
+// minus discordant.
+//
+// This is Kendall's tau over a fixed sample, and it is what the rule stops on
+// because the exact rank correlation cannot be computed here: that needs a sort
+// and 128-bit arithmetic with an integer square root, per nano per evaluation,
+// while a nano's weights never leave shared memory. Counting ordered pairs needs
+// a comparison.
+//
+// Each lane takes every sixteenth pair and predicts both rows itself, in the
+// reference's own order, so no lane depends on another mid-prediction. A tie in
+// the prediction counts as neither: a model emitting one constant would
+// otherwise look perfect and the rule would stop there.
+SW_DEVICE int sw_concordance(const sw_data* d, const sw_w1* w1, int my_b1, int my_w2, int b2, const u32* pairs,
+                             u32 n_pairs, u32 tid) {
+    // Materialise the narrow layer so every lane can predict on its own.
+    int b1v[SW_HIDDEN], w2v[SW_HIDDEN];
+    for (u32 j = 0; j < SW_HIDDEN; j++) {
+        b1v[j] = SW_SHFL(my_b1, j);
+        w2v[j] = SW_SHFL(my_w2, j);
+    }
+
+    int net = 0;
+    for (u32 i = tid; i < n_pairs; i += SW_HIDDEN) {
+        u32 a = pairs[2 * i], b = pairs[2 * i + 1];
+        int pa = sw_predict(w1, b1v, w2v, b2, d->bits + d->row_off[a], d->row_off[a + 1] - d->row_off[a]);
+        int pb = sw_predict(w1, b1v, w2v, b2, d->bits + d->row_off[b], d->row_off[b + 1] - d->row_off[b]);
+        long long dp = (long long)pa - (long long)pb;
+        long long dt = (long long)d->value[a] - (long long)d->value[b];
+        if (dp == 0) continue;
+        net += ((dp > 0) == (dt > 0)) ? 1 : -1;
+    }
+    // Total across lanes. At most SW_VAL_PAIRS either way, so this stays in int.
+    int total = 0;
+    for (u32 j = 0; j < SW_HIDDEN; j++) total += SW_SHFL(net, j);
+    return total;
+}
+
+// Train for `steps` samples drawn from `idx`.
+//
+// With `pairs` given, the weights are scored against them every `eval_every`
+// steps and the best-scoring length is written to `best_steps`. Nothing is
+// snapshotted: a second copy of the input layer would double the 32 KB and push
+// the nano out of shared memory, so the pass records a step count, not a model.
+SW_DEVICE void sw_run_span(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, u32 decay_shift,
+                           u32 decay_every, sw_w1* w1, int* io_b1, int* io_w2, int* io_b2, const u32* idx, u32 idx_len,
+                           u32* order, u32 tid, const u32* pairs, u32 n_pairs, u32 eval_every, int* best_score,
+                           u32* best_steps) {
+    if (idx_len == 0) return;
+    int my_b1 = *io_b1, my_w2 = *io_w2, b2 = *io_b2;
 
     sw_stream shuf;
     sw_stream_init(&shuf, "MATTER/ORDER", seed);
-    if (tid == 0) sw_shuffle(&shuf, order, d->n_rows);
+    if (tid == 0) {
+        for (u32 k = 0; k < idx_len; k++) order[k] = k;
+        sw_shuffle(&shuf, order, idx_len);
+    }
     SW_SYNC();
 
-    const u32 n = d->n_rows;
     for (u32 step = 0; step < steps; step++) {
-        u32 pos = step % n;
+        u32 pos = step % idx_len;
         if (pos == 0 && step > 0) {
-            if (tid == 0) sw_shuffle(&shuf, order, n);
+            if (tid == 0) sw_shuffle(&shuf, order, idx_len);
             SW_SYNC();
         }
-        u32 r = order[pos];
+        u32 r = idx[order[pos]];
         const u32* bits = d->bits + d->row_off[r];
         u32 n_bits = d->row_off[r + 1] - d->row_off[r];
 
@@ -255,23 +345,127 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
             if (e > SW_MAX_ERR) e = SW_MAX_ERR;
             if (e < -SW_MAX_ERR) e = -SW_MAX_ERR;
         }
-        if (e == 0) continue;
 
-        // Backward: per-lane and independent, so it parallelises exactly.
-        long long g2 = sw_shr_round(e * (long long)my_hv, SW_SHIFT);
-        my_w2 = sw_sub_shift(my_w2, g2, lr_shift);
-        if (my_hv > 0) {
-            long long dh = sw_shr_round(e * (long long)my_w2, SW_SHIFT);
-            if (dh != 0) {
-                for (u32 t = 0; t < n_bits; t++) {
-                    u32 k = bits[t] * SW_HIDDEN + tid;
-                    w1[k] = sw_sub_shift_w1(w1[k], dh, lr_shift);
+        if (e != 0) {
+            // Backward: per-lane and independent, so it parallelises exactly.
+            long long g2 = sw_shr_round(e * (long long)my_hv, SW_SHIFT);
+            my_w2 = sw_sub_shift(my_w2, g2, lr_shift);
+            if (my_hv > 0) {
+                long long dh = sw_shr_round(e * (long long)my_w2, SW_SHIFT);
+                if (dh != 0) {
+                    for (u32 t = 0; t < n_bits; t++) {
+                        u32 k = bits[t] * SW_HIDDEN + tid;
+                        w1[k] = sw_sub_shift_w1(w1[k], dh, lr_shift);
+                    }
+                    my_b1 = sw_sub_shift(my_b1, dh, lr_shift);
                 }
-                my_b1 = sw_sub_shift(my_b1, dh, lr_shift);
             }
+            b2 = sw_sub_shift(b2, e, lr_shift);
         }
-        b2 = sw_sub_shift(b2, e, lr_shift);
         SW_SYNC();
+
+        // Decay pulls every weight toward zero by a fixed fraction. A bit seen
+        // once keeps whatever value fitted that one row unless something pulls
+        // it back. Elementwise, so splitting it by column across lanes gives the
+        // reference's answer.
+        if (decay_shift > 0 && decay_every > 0 && (step + 1) % decay_every == 0) {
+            for (u32 i = 0; i < SW_N_IN; i++) {
+                u32 k = i * SW_HIDDEN + tid;
+                w1[k] = (sw_w1)((long long)w1[k] - sw_shr_round((long long)w1[k], decay_shift));
+            }
+            my_w2 = (int)((long long)my_w2 - sw_shr_round((long long)my_w2, decay_shift));
+            SW_SYNC();
+        }
+
+        if (n_pairs > 0 && eval_every > 0 && (step + 1) % eval_every == 0) {
+            int score = sw_concordance(d, w1, my_b1, my_w2, b2, pairs, n_pairs, tid);
+#ifdef SW_DEBUG_SCORES
+            if (tid == 0) sw_dbg_score(step + 1, score, n_pairs);
+#endif
+            if (score > *best_score) {
+                *best_score = score;
+                *best_steps = step + 1;
+            }
+            SW_SYNC();
+        }
+    }
+
+    *io_b1 = my_b1;
+    *io_w2 = my_w2;
+    *io_b2 = b2;
+}
+
+// Train one nano, and write out its narrow layer and weights hash.
+//
+// `w1` is shared, `scratch` and `out_*` are global. Lane j owns hidden unit j.
+// `scratch` must hold SW_SCRATCH_WORDS(n_rows) words.
+SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range,
+                             u32 val_shift, u32 eval_every, u32 decay_shift, u32 decay_every, sw_w1* w1, u32* scratch,
+                             u32 tid, u8 out_hash[32], int* out_tail) {
+    u32* perm = scratch;
+    u32* order = scratch + d->n_rows;
+    u32* pairs = scratch + 2u * d->n_rows;
+
+    int my_b1 = 0, my_w2 = 0, b2 = 0;
+
+    // No validation slice: the original fixed-length schedule, unchanged.
+    if (val_shift == 0) {
+        if (tid == 0) {
+            for (u32 k = 0; k < d->n_rows; k++) perm[k] = k;
+        }
+        SW_SYNC();
+        sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
+        sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm, d->n_rows, order,
+                    tid, 0, 0, 0, 0, 0);
+    } else {
+        // Split the rows. The permutation comes from the nano seed, so every
+        // node reproduces the same split and two nanos on one task split
+        // differently — which is where the swarm's disagreement comes from.
+        u32 n_val = d->n_rows >> val_shift;
+        if (n_val < 1) n_val = 1;
+        u32 n_pairs = 0;
+        if (tid == 0) {
+            sw_stream split;
+            sw_stream_init(&split, "MATTER/VALSPLIT", seed);
+            for (u32 k = 0; k < d->n_rows; k++) perm[k] = k;
+            sw_shuffle(&split, perm, d->n_rows);
+            n_pairs = sw_val_pairs(d, perm, n_val, seed, pairs, SW_VAL_PAIRS);
+        }
+        n_pairs = (u32)SW_SHFL((int)n_pairs, 0);
+        SW_SYNC();
+
+        if (d->n_rows <= n_val + 1) {
+            // Nothing left to fit on; fall back to the plain schedule rather
+            // than training on an empty set.
+            if (tid == 0) {
+                for (u32 k = 0; k < d->n_rows; k++) perm[k] = k;
+            }
+            SW_SYNC();
+            sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
+            sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm, d->n_rows,
+                        order, tid, 0, 0, 0, 0, 0);
+        } else {
+            // Pass 1: train on the fit rows and ask the held-out pairs, every
+            // eval_every steps, how a model this long does on rows it has never
+            // seen. Remember the length that answered best.
+            int best_score = -2147483647 - 1;
+            u32 best_steps = eval_every > 0 ? eval_every : 1;
+            sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
+            sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm + n_val,
+                        d->n_rows - n_val, order, tid, pairs, n_pairs, eval_every, &best_score, &best_steps);
+
+            // Pass 2: start again from the same seed and train on every row,
+            // the validation slice included, for exactly the length that
+            // validated best. One more pass, and it keeps the final model
+            // fitted on all the data.
+            if (tid == 0) {
+                for (u32 k = 0; k < d->n_rows; k++) perm[k] = k;
+            }
+            SW_SYNC();
+            sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
+            sw_run_span(d, seed, best_steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm,
+                        d->n_rows, order, tid, 0, 0, 0, 0, 0);
+        }
     }
 
     // Write the narrow layer out, one entry per lane.
