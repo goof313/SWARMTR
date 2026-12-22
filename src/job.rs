@@ -16,7 +16,11 @@ pub fn encode(data: &Dataset, seeds: &[[u8; 32]], hp: &HParams) -> Vec<u8> {
     u32s(data.rows.len() as u32, &mut b);
     u32s(total_bits as u32, &mut b);
     u32s(seeds.len() as u32, &mut b);
-    u32s(hp.steps, &mut b);
+    // The resolved ceiling, not the schedule's cap. matter_train::resolved_steps is
+    // the single definition the reference trainer uses too: a step count the GPU
+    // and the reference disagreed on would make every card look broken, which is
+    // exactly what a duplicated consensus value did here once already.
+    u32s(matter_train::resolved_steps(hp, data.rows.len()), &mut b);
     u32s(hp.lr_shift, &mut b);
     b.extend_from_slice(&hp.init_range.to_le_bytes());
     // The validated schedule's parameters. Without these the emulator could

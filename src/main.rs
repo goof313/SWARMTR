@@ -117,11 +117,20 @@ fn emu_check() {
     // after a reshuffle or a decay step would otherwise pass unnoticed.
     let real = hparams(matter_train::HP_EARLY_STOP).expect("the validated schedule exists");
     let plain = hparams(HP_DEFAULT).expect("the fixed-length schedule exists");
-    let cases: [(&str, HParams); 4] = [
+    //
+    // The last case is the one a miner actually runs: the consensus schedule
+    // untouched, so its length comes from `resolved_steps` rather than from a
+    // number written here. The four short cases all pin an explicit step count
+    // below the ceiling, which means the clamp never binds in them — they prove
+    // the loops agree but say nothing about the arithmetic that decides how long
+    // to run. On 400 rows the ceiling resolves to the floor of 24,000, which is
+    // mining as it will happen, and it is the case most worth being sure of.
+    let cases: [(&str, HParams); 5] = [
         ("fixed-length, 2k steps", HParams { steps: 2_000, ..plain }),
         ("fixed-length, 6k steps", HParams { steps: 6_000, ..plain }),
         ("validated, 2k steps", HParams { steps: 2_000, eval_every: 250, ..real }),
         ("validated, 6k steps", HParams { steps: 6_000, eval_every: 250, ..real }),
+        ("validated, consensus ceiling", real),
     ];
 
     let mut failed = false;
