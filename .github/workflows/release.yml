@@ -1,6 +1,12 @@
 # Builds Windows, Linux and HiveOS packages and publishes a release.
 # Start it from Actions ("Run workflow", enter a version like 0.1.0-alpha.1)
 # or by pushing a tag like v0.1.0.
+# No macOS job, deliberately. SWARMTR mines with CUDA and no Mac has shipped an
+# NVIDIA GPU since 2018, so a published Mac binary would be a miner that cannot
+# mine: it builds (the GPU driver is loaded at runtime, not linked), starts, finds
+# no card, and reads as broken rather than inapplicable. A Mac job was removed
+# once for runner capacity; this is the reason not to put it back. Mac support
+# means an AMD or Metal backend, not another target here.
 name: release
 on:
   push:

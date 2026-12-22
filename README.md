@@ -63,6 +63,14 @@ executable, and either can be overridden for one run with `--address` and
 **Requirements:** an NVIDIA GPU and driver 525 or newer. No CUDA toolkit: NVIDIA's
 runtime compiler ships in the download. AMD comes later.
 
+**No macOS build, on purpose.** Mining here is CUDA, and no Mac has shipped with
+an NVIDIA GPU since 2018, so a Mac binary would be a miner that cannot mine. The
+code does build on macOS — the GPU driver is loaded at runtime, not linked — which
+is exactly why one must not be published: it would run, find no card, and look
+broken rather than inapplicable. If you are on a Mac and want to check the kernel
+against the reference, build from source and run `--emu-check`, which needs no GPU
+at all. Mining a Mac needs the AMD or Metal backend, not a Mac package.
+
 ## Run this first on a new rig
 
 ```
