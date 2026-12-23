@@ -84,6 +84,25 @@ fn reference_hashes_with(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16, hp:
         .collect()
 }
 
+/// Where the emulator's source is, if it can be found.
+///
+/// Beside the executable first, which is where a release package puts it, then
+/// the tree this was built from. The build path alone is what shipped until now,
+/// and it is meaningless on anyone else's machine: a released binary looked for
+/// `/home/runner/work/SWARMTR/SWARMTR/emu/emu.cpp` and failed with a compiler
+/// error about a directory the user had never heard of. The README sends people
+/// without an NVIDIA card to this command, so it has to work from a package.
+fn emu_root() -> Option<std::path::PathBuf> {
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            roots.push(d.to_path_buf());
+        }
+    }
+    roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    roots.into_iter().find(|r| r.join("emu/emu.cpp").is_file())
+}
+
 /// Compile the kernel for the CPU and run it against the reference. This needs
 /// no GPU, so it runs in CI on every change: if the kernel and the reference
 /// ever disagree, the build fails instead of the chain splitting.
@@ -91,16 +110,39 @@ fn emu_check() {
     let dir = std::env::temp_dir().join(format!("swarmtr-emu-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
 
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let Some(root) = emu_root() else {
+        eprintln!("--emu-check needs the emulator's source, and it is not here.");
+        eprintln!();
+        eprintln!("Looked beside the executable and in the build tree. A release package");
+        eprintln!("carries emu/ and kernel/ next to the binary; if those are missing, run");
+        eprintln!("this from a source checkout instead:");
+        eprintln!("    git clone https://github.com/goof313/SWARMTR && cd SWARMTR");
+        eprintln!("    cargo run --release -- --emu-check");
+        std::process::exit(2);
+    };
     let exe = dir.join("emu");
     let cc = std::env::var("CXX").unwrap_or_else(|_| "g++".into());
-    let out = std::process::Command::new(&cc)
+    let out = match std::process::Command::new(&cc)
         .args(["-std=c++20", "-O2", "-pthread"])
         .arg(root.join("emu/emu.cpp"))
         .arg("-o")
         .arg(&exe)
         .output()
-        .unwrap_or_else(|e| panic!("cannot run {cc}: {e}"));
+    {
+        Ok(o) => o,
+        Err(e) => {
+            // The README sends people without a GPU here, so this has to say what
+            // to install rather than name a binary that is missing.
+            eprintln!("--emu-check compiles the kernel for the CPU and needs a C++ compiler.");
+            eprintln!("Could not run {cc}: {e}");
+            eprintln!();
+            eprintln!("Install one, or point CXX at it:");
+            eprintln!("    Debian/Ubuntu   sudo apt install g++");
+            eprintln!("    Fedora          sudo dnf install gcc-c++");
+            eprintln!("    macOS           xcode-select --install   (then CXX=clang++)");
+            std::process::exit(2);
+        }
+    };
     if !out.status.success() {
         eprintln!("{}", String::from_utf8_lossy(&out.stderr));
         std::process::exit(1);

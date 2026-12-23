@@ -49,6 +49,13 @@ jobs:
           BIN=target/x86_64-unknown-linux-gnu/release/swarmtr
           mkdir -p dist/swarmtr
           cp $BIN nv/libnvrtc* packaging/linux/README.txt packaging/linux/start.sh dist/swarmtr/
+          # The CPU emulator's source, so --emu-check works from the package and
+          # not only from a checkout. 40 KB, and the only way to verify the
+          # kernel without an NVIDIA card. The layout matters: emu.cpp includes
+          # ../kernel/*.h, so both directories go in side by side.
+          mkdir -p dist/swarmtr/emu dist/swarmtr/kernel
+          cp emu/emu.cpp emu/prelude_cpu.h dist/swarmtr/emu/
+          cp kernel/shake.h kernel/nano_core.h dist/swarmtr/kernel/
           cp nv/License.txt dist/swarmtr/NVIDIA-NVRTC-LICENSE.txt
           tar -C dist -czf dist/swarmtr-$V-linux.tar.gz swarmtr
           mkdir -p hive/swarmtr
@@ -96,6 +103,9 @@ jobs:
           PY
           mkdir -p dist/swarmtr
           cp target/release/swarmtr.exe nv/*.dll packaging/windows/README.txt packaging/windows/start.bat dist/swarmtr/
+          mkdir -p dist/swarmtr/emu dist/swarmtr/kernel
+          cp emu/emu.cpp emu/prelude_cpu.h dist/swarmtr/emu/
+          cp kernel/shake.h kernel/nano_core.h dist/swarmtr/kernel/
           cp nv/License.txt dist/swarmtr/NVIDIA-NVRTC-LICENSE.txt
           cd dist && 7z a -tzip swarmtr-$V-win64.zip swarmtr >/dev/null
       - uses: actions/upload-artifact@v4
