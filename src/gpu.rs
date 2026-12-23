@@ -66,6 +66,19 @@ pub fn device_count() -> Result<usize> {
     }
 }
 
+/// What one nano reported about its stages, read back from the card.
+#[derive(Clone, Default, PartialEq, Eq, Debug)]
+pub struct GpuTrace {
+    /// Rows held out of pass one.
+    pub n_val: u32,
+    /// Pairs the stopping rule judged on.
+    pub n_pairs: u32,
+    /// The length pass two was run for.
+    pub best_steps: u32,
+    /// `(steps so far, concordance)` at every evaluation, in order.
+    pub evals: Vec<(u32, i32)>,
+}
+
 pub struct Gpu {
     pub name: String,
     pub cc: (i32, i32),
@@ -76,6 +89,8 @@ pub struct Gpu {
     stream: Arc<CudaStream>,
     train_fn: Option<CudaFunction>,
     pub last_compile_secs: f64,
+    /// Raw trace words from the last batch, SW_TRACE_WORDS per nano.
+    last_trace: Vec<u32>,
 }
 
 impl Gpu {
@@ -93,6 +108,7 @@ impl Gpu {
             stream,
             train_fn: None,
             last_compile_secs: 0.0,
+            last_trace: Vec::new(),
         })
     }
 
@@ -127,6 +143,27 @@ impl Gpu {
 
     /// Train one batch of nanos and return their weights hashes, in seed order.
     /// This is the mining inner loop and the self-test at once.
+    /// What each nano reported about its stages in the last batch, if anything.
+    ///
+    /// Returns `(n_val, n_pairs, best_steps, evals)` per nano, where `evals` is
+    /// `(step, score)` for every evaluation the stopping rule made. Compared
+    /// against the reference's own trace, the first field that differs says
+    /// which stage parted company — rather than a final hash, which says only
+    /// that two implementations disagree somewhere in twenty-four thousand
+    /// steps. That ambiguity cost an evening of looking for a CUDA bug in a
+    /// kernel that did not have one.
+    pub fn traces(&self) -> Vec<GpuTrace> {
+        self.last_trace
+            .chunks_exact(TRACE_WORDS)
+            .map(|t| GpuTrace {
+                n_val: t[0],
+                n_pairs: t[1],
+                best_steps: t[2],
+                evals: (0..t[3].min(64) as usize).map(|k| (t[4 + 2 * k], t[5 + 2 * k] as i32)).collect(),
+            })
+            .collect()
+    }
+
     pub fn train_batch(&mut self, data: &Dataset, seeds: &[[u8; 32]], hp: &matter_train::HParams) -> Result<Vec<[u8; 32]>> {
         self.prepare()?;
         let f = self.train_fn.clone().unwrap();
@@ -189,6 +226,9 @@ impl Gpu {
                 .map_err(derr)?;
         }
         self.stream.synchronize().map_err(derr)?;
+        // Kept for the caller to read if it is comparing stages; the kernel only
+        // writes it when a trace was asked for, so this is zeros otherwise.
+        self.last_trace = self.stream.clone_dtoh(&d_trace).map_err(derr)?;
         let raw = self.stream.clone_dtoh(&d_hash).map_err(derr)?;
         let (hashes, _) = raw.as_chunks::<32>();
         Ok(hashes.to_vec())

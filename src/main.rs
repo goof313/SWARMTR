@@ -58,6 +58,27 @@ fn reference_hashes(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16) -> Vec<S
     reference_hashes_with(data, seeds, hparam_id, hparams(hparam_id).expect("known schedule"))
 }
 
+/// The reference's own account of its stages, for comparing a card against.
+///
+/// `None` for the fixed-length schedule, which has no validation pass and so no
+/// stages to compare: there, a disagreement is in the training loop itself.
+fn ref_trace(data: &Dataset, seed_bytes: &[u8; 32], hparam_id: u16) -> Option<matter_train::Trace> {
+    let hp = hparams(hparam_id)?;
+    if hp.val_shift == 0 {
+        return None;
+    }
+    let spec = matter_core::types::NanoSpec {
+        task_id: seed("task"),
+        seed: *seed_bytes,
+        arch_id: matter_train::ARCH_FP1024_H16,
+        hparam_id,
+        data_hash: data.hash(),
+        code_version: matter_core::types::TRAINER_CODE_VERSION,
+    };
+    let a = matter_train::arch(matter_train::ARCH_FP1024_H16)?;
+    matter_train::train_traced(data, &spec, a, hp).ok().map(|(_, t)| t)
+}
+
 /// The same, for a schedule with a step count the table does not name. The
 /// emulator is slow — sixteen threads through two barriers per shuffle — so the
 /// equivalence check runs short versions of the real schedules.
@@ -305,9 +326,54 @@ fn selftest() {
                     } else {
                         failed = true;
                         println!("FAIL");
+                        let traces = g.traces();
                         for (i, (a, b)) in want.iter().zip(&got).enumerate() {
                             if a != b {
                                 println!("  nano {i}: reference {a}\n          this GPU  {b}");
+                                // Where the two parted company, rather than only
+                                // that they did. A hash tells you nothing about
+                                // which of twenty-four thousand steps went wrong,
+                                // and that ambiguity once sent me looking for a
+                                // CUDA bug in a kernel that did not have one —
+                                // the step count was being resolved two
+                                // different ways on the host.
+                                if let (Some(gt), Some(rt)) = (traces.get(i), ref_trace(&data, &seeds[i], id).as_ref()) {
+                                    let diff = |name: &str, r: u32, k: u32| {
+                                        if r != k {
+                                            println!("          {name}: reference {r}, this GPU {k}  <= first difference");
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    let found = diff("held-out rows", rt.n_val, gt.n_val)
+                                        || diff("scored pairs", rt.n_pairs, gt.n_pairs)
+                                        || {
+                                            let r: Vec<(u32, i32)> =
+                                                rt.evals.iter().map(|&(st, sc)| (st, sc as i32)).collect();
+                                            match r.iter().zip(&gt.evals).position(|(x, y)| x != y) {
+                                                Some(k) => {
+                                                    println!(
+                                                        "          evaluation {}: reference step {} score {}, this GPU step {} score {}  <= first difference",
+                                                        k + 1, r[k].0, r[k].1, gt.evals[k].0, gt.evals[k].1
+                                                    );
+                                                    true
+                                                }
+                                                None if r.len() != gt.evals.len() => {
+                                                    println!(
+                                                        "          evaluations: reference made {}, this GPU made {}  <= first difference",
+                                                        r.len(), gt.evals.len()
+                                                    );
+                                                    true
+                                                }
+                                                None => false,
+                                            }
+                                        }
+                                        || diff("chosen length", rt.best_steps, gt.best_steps);
+                                    if !found {
+                                        println!("          every stage agrees, so the divergence is inside pass two");
+                                    }
+                                }
                             }
                         }
                     }
@@ -640,5 +706,43 @@ mod launch_agreement {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod trace_checks {
+    use super::*;
+
+    /// The stages the failure report compares against must themselves be right.
+    ///
+    /// A diagnostic that reports confidently from a wrong reference is worse
+    /// than none, so these are pinned to values the CPU emulator reported
+    /// independently for the same configuration: 73 rows held out of 292, 2,048
+    /// scored pairs, six evaluations, and 16,000 steps chosen for nano 0.
+    #[test]
+    fn the_reference_trace_matches_what_the_emulator_reported() {
+        let (data, seeds, _) = check_case(400, 4, matter_train::HP_EARLY_STOP);
+        let t = ref_trace(&data, &seeds[0], matter_train::HP_EARLY_STOP).expect("the validated schedule traces");
+        assert_eq!(data.rows.len(), 292);
+        assert_eq!(t.n_val, 73, "a quarter of the rows are held out of pass one");
+        assert_eq!(t.n_pairs, 2_048);
+        assert_eq!(t.evals.len(), 6, "a 24,000 step ceiling evaluated every 4,000");
+        assert_eq!(t.best_steps, 16_000);
+        assert_eq!(t.evals[0].0, 4_000, "the first evaluation is one interval in");
+        assert_eq!(t.evals[5].0, 24_000, "the last lands exactly on the ceiling");
+        // The chosen length must be one it actually evaluated, or the report
+        // would be comparing against a step count nothing was measured at.
+        assert!(t.evals.iter().any(|&(step, _)| step == t.best_steps));
+        // And it must be the best-scoring one.
+        let best = t.evals.iter().max_by_key(|&&(_, score)| score).unwrap();
+        assert_eq!(best.0, t.best_steps, "the chosen length is the best scoring one");
+    }
+
+    /// The fixed-length schedule has no stages, and must say so rather than
+    /// inventing some: a disagreement there is in the training loop itself.
+    #[test]
+    fn the_fixed_length_schedule_has_no_stages_to_compare() {
+        let (data, seeds, _) = check_case(400, 1, HP_DEFAULT);
+        assert!(ref_trace(&data, &seeds[0], HP_DEFAULT).is_none());
     }
 }

@@ -232,7 +232,7 @@ dependencies = [
 [[package]]
 name = "matter-core"
 version = "0.1.0"
-source = "git+https://github.com/goof313/matter-network#83c26c56c346e86b1cdccbb8035645c6e57f2f31"
+source = "git+https://github.com/goof313/matter-network#4017edc482c22b2eab3f81127324f01682dffd10"
 dependencies = [
  "bip39",
  "getrandom",
@@ -243,7 +243,7 @@ dependencies = [
 [[package]]
 name = "matter-train"
 version = "0.1.0"
-source = "git+https://github.com/goof313/matter-network#83c26c56c346e86b1cdccbb8035645c6e57f2f31"
+source = "git+https://github.com/goof313/matter-network#4017edc482c22b2eab3f81127324f01682dffd10"
 dependencies = [
  "matter-core",
 ]
