@@ -599,3 +599,46 @@ mod selftest_checks {
         assert!(validated.eval_every > 0, "and actually evaluate");
     }
 }
+
+#[cfg(test)]
+mod launch_agreement {
+    use super::*;
+
+    /// Every path that feeds the kernel must resolve the same step count.
+    ///
+    /// This is the test that was missing. The ceiling moved from a fixed count
+    /// to one scaled by the dataset; `job::encode` was taught to resolve it and
+    /// the GPU launch was not, so the cards were handed 256,000 steps while
+    /// every node verified against 24,000. Six working GPUs failed a check that
+    /// had just passed on CPU, because `--emu-check` reads the job file and so
+    /// exercised only the path that had been fixed.
+    ///
+    /// Reading the step count back out of the encoded job is the point: it
+    /// compares what the kernel is actually told, not what two call sites happen
+    /// to say in source.
+    #[test]
+    fn the_job_and_the_gpu_launch_agree_on_the_step_count() {
+        for rows in [292usize, 400, 1_024, 47_191] {
+            let data = synth::dataset(seed("agree"), rows, 0);
+            for id in [HP_DEFAULT, matter_train::HP_EARLY_STOP] {
+                let hp = hparams(id).expect("known schedule");
+                // What the job file carries, read back from its bytes.
+                let bytes = job::encode(&data, &[[0u8; 32]], &hp);
+                let in_job = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+                // What the GPU launch passes.
+                let at_launch = matter_train::resolved_steps(&hp, data.rows.len());
+                assert_eq!(
+                    in_job, at_launch,
+                    "schedule {id} on {} rows: job says {in_job}, launch says {at_launch}",
+                    data.rows.len()
+                );
+                // And both must be what the reference trains for.
+                if hp.val_shift == 0 {
+                    assert_eq!(in_job, hp.steps, "the fixed-length schedule trains its full length");
+                } else {
+                    assert_eq!(in_job, matter_train::ceiling_for(data.rows.len()).min(hp.steps));
+                }
+            }
+        }
+    }
+}

@@ -79,17 +79,26 @@ int main(int argc, char** argv) {
     for (u32 nano = 0; nano < n_nanos; nano++) {
         std::vector<std::thread> ts;
         u8 h[32];
+        // Same trace the GPU writes, so the two can be compared stage by stage
+        // against the reference rather than only at the final hash.
+        std::vector<u32> trace(SW_TRACE_WORDS, 0);
         for (u32 t = 0; t < threads; t++) {
             ts.emplace_back([&, t] {
                 sw_emu_lane = t;
                 sw_train_nano(&d, seeds.data() + (size_t)nano * 32, steps, lr_shift, init_range, val_shift,
-                              eval_every, decay_shift, decay_every, w1.data(), scratch.data(), t, h, tail.data());
+                              eval_every, decay_shift, decay_every, w1.data(), scratch.data(), t, h, tail.data(),
+                              trace.data());
             });
         }
         for (auto& x : ts) x.join();
 
         for (int i = 0; i < 32; i++) printf("%02x", h[i]);
         printf("\n");
+        if (getenv("SW_TRACE")) {
+            printf("trace n_val %u n_pairs %u best_steps %u evals %u\n", trace[0], trace[1], trace[2], trace[3]);
+            for (u32 k = 0; k < trace[3] && k < SW_TRACE_EVALS; k++)
+                printf("  eval %u %d\n", trace[4 + 2 * k], (int)trace[5 + 2 * k]);
+        }
         fflush(stdout);
     }
     return 0;

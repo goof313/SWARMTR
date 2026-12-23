@@ -16,3 +16,6 @@ pub const HIDDEN: u32 = 16;
 pub const W1_LEN: usize = N_IN * HIDDEN as usize;
 /// The narrow second layer, as ints: b1, w2, b2.
 pub const TAIL_LEN: usize = 2 * HIDDEN as usize + 1;
+/// Words of trace a nano may write, when one is asked for. Must match
+/// SW_TRACE_WORDS in kernel/nano_core.h.
+pub const TRACE_WORDS: usize = 132;

@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use crate::job;
 use matter_train::VAL_PAIRS;
-use crate::kernel::{cuda_source, HIDDEN, TAIL_LEN, W1_LEN};
+use crate::kernel::{cuda_source, HIDDEN, TAIL_LEN, TRACE_WORDS, W1_LEN};
 
 fn derr<E: std::fmt::Debug>(e: E) -> String {
     format!("{e:?}")
@@ -151,6 +151,18 @@ impl Gpu {
         let mut d_scratch = self.stream.alloc_zeros::<u32>(scratch_words * n as usize).map_err(derr)?;
         let mut d_hash = self.stream.alloc_zeros::<u8>(32 * n as usize).map_err(derr)?;
 
+        // The resolved ceiling, exactly as the reference and the job encoder
+        // resolve it. Passing hp.steps here sends the cards a different schedule
+        // from the one every node verifies against, and they are then rejected
+        // for training the wrong length — which is what happened: the ceiling
+        // moved from a fixed count to one scaled by dataset, job::encode was
+        // taught to resolve it and this launch was not. --emu-check reads the
+        // job file, so it exercised the encoder and never this, and six working
+        // cards failed a check that had just passed on CPU.
+        let steps = matter_train::resolved_steps(hp, n_rows as usize);
+        // Per nano, written only when something is tracing; see SW_TRACE_WORDS.
+        let mut d_trace = self.stream.alloc_zeros::<u32>(TRACE_WORDS * n as usize).map_err(derr)?;
+
         let cfg = LaunchConfig { grid_dim: (n, 1, 1), block_dim: (HIDDEN, 1, 1), shared_mem_bytes: 0 };
         unsafe {
             self.stream
@@ -160,7 +172,7 @@ impl Gpu {
                 .arg(&d_val)
                 .arg(&n_rows)
                 .arg(&d_seeds)
-                .arg(&hp.steps)
+                .arg(&steps)
                 .arg(&hp.lr_shift)
                 .arg(&hp.init_range)
                 .arg(&hp.val_shift)
@@ -171,6 +183,7 @@ impl Gpu {
                 .arg(&mut d_tail)
                 .arg(&mut d_scratch)
                 .arg(&mut d_hash)
+                .arg(&mut d_trace)
                 .arg(&n)
                 .launch(cfg)
                 .map_err(derr)?;

@@ -201,6 +201,20 @@ SW_DEVICE int sw_predict(const sw_w1* w1, const int* b1, const int* w2, int b2, 
 // validation split, a visit order, and the pairs.
 #define SW_SCRATCH_WORDS(n_rows) (2u * (n_rows) + 2u * SW_VAL_PAIRS)
 
+// Words of trace a nano may write, when one is asked for.
+//
+//   [0] rows held out of pass one
+//   [1] pairs the stopping rule judges on
+//   [2] length pass two was run for
+//   [3] how many evaluations were recorded
+//   [4 + 2k] step of evaluation k, [5 + 2k] its score, as a signed int
+//
+// Nothing in consensus reads this. It exists so a card that disagrees with the
+// reference can be compared a stage at a time rather than only at the final
+// hash, which says that two implementations differ and nothing about where.
+#define SW_TRACE_WORDS 132u
+#define SW_TRACE_EVALS 64u
+
 // Initial weights for a seed. Pass two restarts from exactly here, so this is
 // called twice and must give the same answer both times.
 SW_DEVICE void sw_init_nano(const u8 seed[32], int init_range, sw_w1* w1, int* my_b1, int* my_w2, int* b2, u32 tid) {
@@ -305,7 +319,7 @@ SW_DEVICE int sw_concordance(const sw_data* d, const sw_w1* w1, int my_b1, int m
 SW_DEVICE void sw_run_span(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, u32 decay_shift,
                            u32 decay_every, sw_w1* w1, int* io_b1, int* io_w2, int* io_b2, const u32* idx, u32 idx_len,
                            u32* order, u32 tid, const u32* pairs, u32 n_pairs, u32 eval_every, int* best_score,
-                           u32* best_steps) {
+                           u32* best_steps, u32* trace) {
     if (idx_len == 0) return;
     int my_b1 = *io_b1, my_w2 = *io_w2, b2 = *io_b2;
 
@@ -382,6 +396,14 @@ SW_DEVICE void sw_run_span(const sw_data* d, const u8 seed[32], u32 steps, u32 l
 #ifdef SW_DEBUG_SCORES
             if (tid == 0) sw_dbg_score(step + 1, score, n_pairs);
 #endif
+            if (trace != 0 && tid == 0) {
+                u32 k = trace[3];
+                if (k < SW_TRACE_EVALS) {
+                    trace[4 + 2 * k] = step + 1;
+                    trace[5 + 2 * k] = (u32)score;
+                    trace[3] = k + 1;
+                }
+            }
             if (score > *best_score) {
                 *best_score = score;
                 *best_steps = step + 1;
@@ -401,7 +423,7 @@ SW_DEVICE void sw_run_span(const sw_data* d, const u8 seed[32], u32 steps, u32 l
 // `scratch` must hold SW_SCRATCH_WORDS(n_rows) words.
 SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32 lr_shift, int init_range,
                              u32 val_shift, u32 eval_every, u32 decay_shift, u32 decay_every, sw_w1* w1, u32* scratch,
-                             u32 tid, u8 out_hash[32], int* out_tail) {
+                             u32 tid, u8 out_hash[32], int* out_tail, u32* trace) {
     u32* perm = scratch;
     u32* order = scratch + d->n_rows;
     u32* pairs = scratch + 2u * d->n_rows;
@@ -416,7 +438,7 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
         SW_SYNC();
         sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
         sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm, d->n_rows, order,
-                    tid, 0, 0, 0, 0, 0);
+                    tid, 0, 0, 0, 0, 0, 0);
     } else {
         // Split the rows. The permutation comes from the nano seed, so every
         // node reproduces the same split and two nanos on one task split
@@ -424,6 +446,11 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
         u32 n_val = d->n_rows >> val_shift;
         if (n_val < 1) n_val = 1;
         u32 n_pairs = 0;
+        if (trace != 0 && tid == 0) {
+            trace[0] = n_val;
+            trace[2] = 0;
+            trace[3] = 0;
+        }
         if (tid == 0) {
             sw_stream split;
             sw_stream_init(&split, "MATTER/VALSPLIT", seed);
@@ -432,6 +459,7 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
             n_pairs = sw_val_pairs(d, perm, n_val, seed, pairs, SW_VAL_PAIRS);
         }
         n_pairs = (u32)SW_SHFL((int)n_pairs, 0);
+        if (trace != 0 && tid == 0) trace[1] = n_pairs;
         SW_SYNC();
 
         if (d->n_rows <= n_val + 1) {
@@ -443,7 +471,7 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
             SW_SYNC();
             sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
             sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm, d->n_rows,
-                        order, tid, 0, 0, 0, 0, 0);
+                        order, tid, 0, 0, 0, 0, 0, 0);
         } else {
             // Pass 1: train on the fit rows and ask the held-out pairs, every
             // eval_every steps, how a model this long does on rows it has never
@@ -452,7 +480,9 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
             u32 best_steps = eval_every > 0 ? eval_every : 1;
             sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
             sw_run_span(d, seed, steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm + n_val,
-                        d->n_rows - n_val, order, tid, pairs, n_pairs, eval_every, &best_score, &best_steps);
+                        d->n_rows - n_val, order, tid, pairs, n_pairs, eval_every, &best_score, &best_steps, trace);
+
+            if (trace != 0 && tid == 0) trace[2] = best_steps;
 
             // Pass 2: start again from the same seed and train on every row,
             // the validation slice included, for exactly the length that
@@ -464,7 +494,7 @@ SW_DEVICE void sw_train_nano(const sw_data* d, const u8 seed[32], u32 steps, u32
             SW_SYNC();
             sw_init_nano(seed, init_range, w1, &my_b1, &my_w2, &b2, tid);
             sw_run_span(d, seed, best_steps, lr_shift, decay_shift, decay_every, w1, &my_b1, &my_w2, &b2, perm,
-                        d->n_rows, order, tid, 0, 0, 0, 0, 0);
+                        d->n_rows, order, tid, 0, 0, 0, 0, 0, 0);
         }
     }
 
