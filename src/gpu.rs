@@ -153,8 +153,9 @@ impl Gpu {
     /// steps. That ambiguity cost an evening of looking for a CUDA bug in a
     /// kernel that did not have one.
     pub fn traces(&self) -> Vec<GpuTrace> {
-        self.last_trace
-            .chunks_exact(TRACE_WORDS)
+        let (per_nano, _) = self.last_trace.as_chunks::<TRACE_WORDS>();
+        per_nano
+            .iter()
             .map(|t| GpuTrace {
                 n_val: t[0],
                 n_pairs: t[1],
