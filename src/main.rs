@@ -94,10 +94,8 @@ fn reference_hashes_with(data: &Dataset, seeds: &[[u8; 32]], hparam_id: u16, hp:
 /// without an NVIDIA card to this command, so it has to work from a package.
 fn emu_root() -> Option<std::path::PathBuf> {
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(d) = exe.parent() {
-            roots.push(d.to_path_buf());
-        }
+    if let Ok(Some(d)) = std::env::current_exe().map(|e| e.parent().map(|d| d.to_path_buf())) {
+        roots.push(d);
     }
     roots.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     roots.into_iter().find(|r| r.join("emu/emu.cpp").is_file())
